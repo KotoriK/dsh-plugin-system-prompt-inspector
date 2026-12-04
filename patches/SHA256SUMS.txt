@@ -1,0 +1,2 @@
+050ba0caf00d922e9553ecdc7055b38e76ac28678d95f57ce68e0ce082dd1ce7  dsh-prompt-inspector-web.patch
+666a7509c99ac8dbe43dec2cac91ddb90662a663e2ccbad6832122edf4ef5a8a  dsh-prompt-inspector-web-upgrade.patch

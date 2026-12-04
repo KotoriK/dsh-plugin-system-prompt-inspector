@@ -1,0 +1,556 @@
+diff --git a/apps/web/tests/prompt-inspector.e2e.ts b/apps/web/tests/prompt-inspector.e2e.ts
+new file mode 100644
+index 0000000..323ce4b
+--- /dev/null
++++ b/apps/web/tests/prompt-inspector.e2e.ts
+@@ -0,0 +1,128 @@
++/** Chromium fixture compiles the production panel and its actual DSH UI primitives.
++ * The host face is synthetic; Session binding and remote dispatch are covered
++ * separately in the ui-commands SlotRegistry test.
++ */
++import { join, resolve } from 'node:path'
++import { build } from 'vite'
++import tsconfigPaths from 'vite-tsconfig-paths'
++import { chromium } from 'playwright'
++import { expect, it, onTestFinished } from 'vitest'
++
++const ROOT = resolve(import.meta.dirname, '../../..')
++
++async function compilePanel(): Promise<{ script: string; css: string }> {
++  const entry = join(ROOT, 'apps/web/prompt-inspector-fixture.tsx')
++  const src = (relative: string) => JSON.stringify(join(ROOT, 'packages/client', relative))
++  const source = `
++    import { useState } from 'react'
++    import { createRoot } from 'react-dom/client'
++    import { PromptInspector, en } from ${src('ui-commands/src/client/PromptInspector.tsx')}
++    import ${src('ui-theme/src/styles/base.css')}
++    import ${src('ui-theme/src/styles/design-platform.css')}
++    const api = window.fixture = { ready: false, allowed: true, captured: false, count: 0, exportCount: 0 }
++    const available = async () => api.ready
++    const listen = callback => { api.reload = callback; return () => { delete api.reload } }
++    const inspect = async action => {
++      if (action === 'export') { api.exportCount++; return { status: 'ok', text: 'Local report saved: fixture.json' } }
++      api.count++
++      if (api.block) return new Promise(resolve => { api.release = resolve })
++      return api.captured ? {status:'ok', text:'• persona: fixture-provider → fixture-hook\\n' + 'A'.repeat(800) + '\\n<img data-untrusted>'}
++        : {status:'empty'}
++    }
++    function Fixture() {
++      const [sessionId, session] = useState('first')
++      return <main style={{padding: 16}}>
++        <button type="button" onClick={() => session('second')}>Switch session</button>
++        <PromptInspector sessionId={sessionId} useSession={select => select({openState:'open'})}
++          useAccess={() => api.allowed} available={available} watchAvailability={listen} inspect={inspect} t={key => en[key]} />
++      </main>
++    }
++    createRoot(document.getElementById('root')).render(<Fixture />)
++  `
++  const output = await build({
++    configFile: false, root: join(ROOT, 'apps/web'), logLevel: 'error',
++    resolve: { alias: {
++      '@deepseek-ai/dsh-client-ui-primitives/client': join(ROOT, 'packages/client/ui-primitives/src/client/index.ts'),
++    } },
++    plugins: [tsconfigPaths({ projects: [join(ROOT, 'tsconfig.base.json')] }), { name: 'prompt-inspector-fixture', resolveId: id => id === entry ? entry : null, load: id => id === entry ? source : null }],
++    esbuild: { jsx: 'automatic', jsxDev: false },
++    define: { 'process.env.NODE_ENV': JSON.stringify('production') },
++    build: { write: false, lib: { entry, name: 'PromptInspectorFixture', formats: ['iife'] } },
++  })
++  if ('on' in output) throw new Error('An in-memory bundle is required')
++  const entries = (Array.isArray(output) ? output : [output]).flatMap(part => part.output)
++  const script = entries.find(entry => entry.type === 'chunk')
++  const css = entries.find(entry => entry.type === 'asset' && entry.fileName.endsWith('.css'))
++  if (script?.type !== 'chunk' || css?.type !== 'asset') throw new Error('No fixture assets were built')
++  return { script: script.code, css: typeof css.source === 'string' ? css.source : new TextDecoder().decode(css.source) }
++}
++
++type BrowserFixture = {
++  ready: boolean; captured: boolean; count: number; exportCount: number; block?: boolean
++  reload?: () => void; release?: (value: { status: 'ok'; text: string }) => void
++}
++
++it('renders a session-scoped inspector on 390px and wide Chromium without inline prompt or implicit export', async () => {
++  const { script, css } = await compilePanel()
++  const browser = await chromium.launch({
++    headless: true,
++    ...(process.env.DSH_TEST_CHROMIUM ? { executablePath: process.env.DSH_TEST_CHROMIUM } : {}),
++  })
++  onTestFinished(() => browser.close())
++  for (const width of [390, 1440]) {
++    const page = await browser.newPage({ viewport: { width, height: 700 } })
++    const errors: Error[] = []
++    page.on('pageerror', error => errors.push(error))
++    await page.setContent('<main id="root"></main>')
++    await page.addStyleTag({ content: css })
++    await page.addScriptTag({ content: script })
++    await page.waitForFunction(() => (window as unknown as { fixture: BrowserFixture }).fixture.reload)
++    const trigger = page.getByRole('button', { name: 'System prompt inspector' })
++    expect(await trigger.count()).toBe(0)
++    await page.evaluate(() => {
++      const state = (window as unknown as { fixture: BrowserFixture }).fixture
++      state.ready = true
++      state.reload?.()
++    })
++    await trigger.focus()
++    await trigger.press('Enter')
++    const dialog = page.getByRole('dialog', { name: 'System prompt inspector' })
++    await dialog.getByText('No assembly captured yet.', { exact: false }).waitFor()
++    expect(await dialog.getByRole('button', { name: 'Export diff' }).isDisabled()).toBe(true)
++    await page.evaluate(() => { (window as unknown as { fixture: BrowserFixture }).fixture.captured = true })
++    await dialog.getByRole('button', { name: 'Refresh summary' }).click()
++    await dialog.getByText('fixture-provider', { exact: false }).waitFor()
++    expect(await dialog.locator('[data-untrusted]').count()).toBe(0)
++    expect(await dialog.evaluate(el => el.getBoundingClientRect().width)).toBeLessThanOrEqual(width)
++    await dialog.getByRole('button', { name: 'Export diff' }).click()
++    const cancel = dialog.getByRole('button', { name: 'Cancel' })
++    await expect.poll(() => cancel.evaluate(el => document.activeElement === el)).toBe(true)
++    await cancel.press('Enter')
++    await expect.poll(() => dialog.getByRole('button', { name: 'Export diff' }).evaluate(el => document.activeElement === el)).toBe(true)
++    const exports = () => page.evaluate(() => (window as unknown as { fixture: BrowserFixture }).fixture.exportCount)
++    expect(await exports()).toBe(0)
++    await dialog.getByRole('button', { name: 'Export diff' }).click()
++    await dialog.getByRole('button', { name: 'Save on DSH host' }).click()
++    await dialog.getByText('Local report saved: fixture.json').waitFor()
++    expect(await exports()).toBe(1)
++    await page.keyboard.press('Escape')
++    await dialog.waitFor({state:'hidden'})
++    expect(await trigger.evaluate(el => el === document.activeElement)).toBe(true)
++    await page.evaluate(() => { (window as unknown as { fixture: BrowserFixture }).fixture.block = true })
++    await trigger.click()
++    await page.waitForFunction(() => (window as unknown as { fixture: BrowserFixture }).fixture.release)
++    await page.getByRole('button', { name: 'Switch session' }).evaluate(el => (el as HTMLElement).click())
++    await page.evaluate(() => {
++      const state = (window as unknown as { fixture: BrowserFixture }).fixture
++      state.release?.({status:'ok', text:'old session'})
++      state.block = false
++      state.captured = false
++    })
++    await dialog.waitFor({ state: 'hidden' })
++    await trigger.click()
++    await dialog.getByText('No assembly captured yet.', { exact: false }).waitFor()
++    expect(await dialog.getByText('old session').count()).toBe(0)
++    expect(errors).toEqual([])
++    await page.close()
++  }
++}, 60_000)
+diff --git a/packages/client/ui-commands/src/client/PromptInspector.module.css b/packages/client/ui-commands/src/client/PromptInspector.module.css
+new file mode 100644
+index 0000000..fcef7a0
+--- /dev/null
++++ b/packages/client/ui-commands/src/client/PromptInspector.module.css
+@@ -0,0 +1,32 @@
++.dialog {
++  width: min(42rem, 100%);
++  max-height: 100%;
++}
++
++.content {
++  min-height: 0;
++  overflow: auto;
++  overscroll-behavior: contain;
++}
++
++.body { display: grid; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
++.body p { margin: 0; }
++.summary {
++  margin: 0;
++  padding: 12px;
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++  color: var(--dsw-alias-label-primary);
++  background: var(--dsw-alias-bg-layer-1);
++  border-radius: 8px;
++  line-height: 1.55;
++}
++.hint { color: var(--dsw-alias-label-secondary); }
++.actions { display: flex; flex-wrap: wrap; gap: 8px; }
++.confirm {
++  display: grid;
++  gap: 8px;
++  padding: 12px;
++  border-radius: 8px;
++  background: var(--dsw-alias-bg-layer-1);
++}
+diff --git a/packages/client/ui-commands/src/client/PromptInspector.tsx b/packages/client/ui-commands/src/client/PromptInspector.tsx
+new file mode 100644
+index 0000000..11dc1a3
+--- /dev/null
++++ b/packages/client/ui-commands/src/client/PromptInspector.tsx
+@@ -0,0 +1,163 @@
++import { useEffect, useId, useRef, useState } from 'react'
++import { Button, IconInspectOutlineRegular, Modal, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
++import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
++import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
++import type {} from '@deepseek-ai/dsh-client-ui-session/client'
++import css from './PromptInspector.module.css'
++
++export const NS = 'promptInspector'
++export const en = {
++  title: 'System prompt inspector',
++  description: 'See who contributed to the latest assembly for this conversation. This is not the request sent to the model.',
++  close: 'Close',
++  refresh: 'Refresh summary',
++  export: 'Export diff',
++  confirm: 'Save on DSH host',
++  cancel: 'Cancel',
++  exportNote: 'The JSON contains the full prompt and diffs. It is saved to the private directory configured on the DSH host, not downloaded by this browser.',
++  loading: 'Loading…',
++  failure: 'The inspector could not complete the request. Try again.',
++  empty: 'No assembly captured yet. Run a turn in this conversation, then refresh.',
++  disabled: 'Export is disabled. Configure exportDirectory on the DSH host.',
++  notAvailable: 'The inspector is no longer available in this conversation.',
++  localOnly: 'To change the text at the beginning or end, edit prepend and append in the host plugin configuration.',
++} as const
++export const zh: Record<keyof typeof en, string> = {
++  title: '系统提示词检查',
++  description: '查看当前会话最近一次组装的段落来源。这不代表模型实际收到的请求内容。',
++  close: '关闭',
++  refresh: '刷新摘要',
++  export: '导出差异',
++  confirm: '保存到 DSH 主机',
++  cancel: '取消',
++  exportNote: 'JSON 包含完整提示词和差异，会保存到 DSH 主机配置的私有目录，不会下载到浏览器。',
++  loading: '正在读取…',
++  failure: '检查器未能完成操作，请重试。',
++  empty: '还没有组装记录。请先在当前会话运行一轮，再刷新。',
++  disabled: '导出未开启。请在 DSH 主机配置 exportDirectory。',
++  notAvailable: '当前会话已无法使用检查器。',
++  localOnly: '如需修改首尾文字，请在宿主插件配置中编辑 prepend 和 append。',
++}
++
++declare module '@deepseek-ai/dsh-client-ui-slots/client' {
++  interface LocaleNamespaceMap { promptInspector: keyof typeof en }
++}
++
++export type InspectorAction = 'summary' | 'export'
++export type InspectorResult =
++  | { status: 'ok'; text: string }
++  | { status: 'empty' | 'disabled' | 'notAvailable' | 'failure' }
++
++export interface PromptInspectorFace {
++  readonly available: () => Promise<boolean>
++  readonly watchAvailability: (refresh: () => void) => () => void
++  readonly inspect: (action: InspectorAction) => Promise<InspectorResult>
++}
++
++type Props = PropsRuntime<'conversation.session.header.utilities'> & PropsLocale<typeof NS> & InjectFace<PromptInspectorFace>
++
++export function PromptInspector(props: Props) {
++  const canList = props.useAccess('commands/list')
++  const canRun = props.useAccess('commands/execute')
++  const state = props.useSession(session => session.openState)
++  if (!canList || !canRun || state !== 'open') return null
++  // Do not reuse a dialog, confirmation, or async result across session scopes.
++  return <InspectorForSession key={props.sessionId} {...props} />
++}
++
++function InspectorForSession({ available, watchAvailability, inspect, t }: Props) {
++  const [visible, setVisible] = useState(false)
++  const [open, setOpen] = useState(false)
++  const [confirm, setConfirm] = useState(false)
++  const [summary, setSummary] = useState<InspectorResult>()
++  const [notice, setNotice] = useState<InspectorResult>()
++  const [pending, setPending] = useState<InspectorAction>()
++  const active = useRef<symbol | null>(null)
++  const cancelButton = useRef<HTMLButtonElement>(null)
++  const exportButton = useRef<HTMLButtonElement>(null)
++  const noticeId = useId()
++
++  function clear() {
++    active.current = null
++    setOpen(false)
++    setConfirm(false)
++    setSummary(undefined)
++    setNotice(undefined)
++    setPending(undefined)
++  }
++
++  useEffect(() => {
++    let revision = 0
++    let live = true
++    const refresh = (): void => {
++      const id = ++revision
++      void Promise.resolve().then(available).catch(() => false).then(value => {
++        if (!live || id !== revision) return
++        setVisible(value)
++        if (!value) clear()
++      })
++    }
++    refresh()
++    const unwatch = watchAvailability(() => {
++      clear()
++      setVisible(false)
++      refresh()
++    })
++    return () => { live = false; active.current = null; unwatch() }
++  }, [available, watchAvailability])
++
++  useEffect(() => { if (confirm) cancelButton.current?.focus() }, [confirm])
++
++  function run(action: InspectorAction): void {
++    if (active.current !== null) return
++    const token = Symbol(action)
++    active.current = token
++    setConfirm(false)
++    setPending(action)
++    if (action === 'export') setNotice(undefined)
++    void Promise.resolve().then(() => active.current === token ? inspect(action) : undefined)
++      .catch((): InspectorResult => ({ status: 'failure' })).then(result => {
++      if (result === undefined || active.current !== token) return
++      active.current = null
++      setPending(undefined)
++      if (action === 'summary') setSummary(result)
++      else setNotice(result)
++    })
++  }
++
++  if (!visible) return null
++  return <>
++    <Tooltip label={t('title')} side="bottom" delayMs={500}>
++      <Button size="sm" type="button" aria-label={t('title')} aria-haspopup="dialog" aria-expanded={open}
++        onClick={() => { setOpen(true); run('summary') }}>
++        <IconInspectOutlineRegular size={16} aria-hidden="true" />
++      </Button>
++    </Tooltip>
++    <Modal open={open} onClose={clear} title={t('title')} description={t('description')} closeLabel={t('close')}
++      className={css.dialog ?? ""} contentClassName={css.content ?? ""}>
++      <div className={css.body} aria-busy={pending !== undefined}>
++        {pending === 'summary' && <p role="status">{t('loading')}</p>}
++        {pending !== 'summary' && summary && (summary.status === 'ok'
++          ? <pre className={css.summary}>{summary.text}</pre> : <p role="status">{t(summary.status)}</p>)}
++        <p className={css.hint}>{t('localOnly')}</p>
++        <div className={css.actions}>
++          <Button type="button" size="sm" disabled={pending !== undefined || confirm} onClick={() => run('summary')}>{t('refresh')}</Button>
++          {!confirm && <Button ref={exportButton} type="button" size="sm" disabled={pending !== undefined || summary?.status !== 'ok'}
++            onClick={() => { setNotice(undefined); setConfirm(true) }}>{t('export')}</Button>}
++        </div>
++        {confirm && <div className={css.confirm} role="group" aria-describedby={noticeId}>
++          <p id={noticeId}>{t('exportNote')}</p>
++          <div className={css.actions}>
++            <Button ref={cancelButton} size="sm" type="button" onClick={() => {
++              setConfirm(false)
++              requestAnimationFrame(() => exportButton.current?.focus())
++            }}>{t('cancel')}</Button>
++            <Button size="sm" type="button" onClick={() => run('export')}>{t('confirm')}</Button>
++          </div>
++        </div>}
++        {pending === 'export' && <p role="status">{t('loading')}</p>}
++        {notice && <p role="status">{notice.status === 'ok' ? notice.text : t(notice.status)}</p>}
++      </div>
++    </Modal>
++  </>
++}
+diff --git a/packages/client/ui-commands/src/client/index.ts b/packages/client/ui-commands/src/client/index.ts
+index 5f0337d..b211b33 100644
+--- a/packages/client/ui-commands/src/client/index.ts
++++ b/packages/client/ui-commands/src/client/index.ts
+@@ -16,6 +16,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
+ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+ import { CommandUiRuntime } from './service.ts'
++import { mountPromptInspector } from './prompt-inspector-slot.ts'
+ import type { PopupSelectInjected } from './PopupSelectView.tsx'
+ import { PopupSelectView } from './PopupSelectView.tsx'
+ import { en, ja, es, fr, de, ru, pt, zh, type CommandKey } from './locales.ts'
+@@ -59,6 +60,7 @@ export function apply(ctx: ClientContext): void {
+   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-commands: dictionaries')
+   ctx.plugin(CommandUiRuntime)
+   ctx.inject(['slots', 'commandUi', 'sessions'], (scope: ClientContext) => {
++    mountPromptInspector(scope)
+     const command = scope.commandUi
+     const sessions = scope.get('sessions') as ISessions
+     scope.slots.inject('conversation.input.overlay', () => scope.slots.register({
+diff --git a/packages/client/ui-commands/src/client/prompt-inspector-slot.ts b/packages/client/ui-commands/src/client/prompt-inspector-slot.ts
+new file mode 100644
+index 0000000..343a5eb
+--- /dev/null
++++ b/packages/client/ui-commands/src/client/prompt-inspector-slot.ts
+@@ -0,0 +1,47 @@
++import type { Context } from '@deepseek-ai/cordis'
++import type {} from '@deepseek-ai/dsh-api-remotes/client'
++import type {} from '@deepseek-ai/dsh-client-locale/client'
++import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
++import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
++import type {} from '@deepseek-ai/dsh-client-ui-session/client'
++import { en, zh, NS, PromptInspector, type InspectorResult, type PromptInspectorFace } from './PromptInspector.tsx'
++
++const COMMAND = 'prompt-inspect'
++
++/** Optional feature of the command surface. There is no separate RPC or URL. */
++export function mountPromptInspector(ctx: Context): void {
++  ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'prompt-inspector: dictionaries')
++  ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
++    name: 'conversation.session.header.utilities',
++    id: COMMAND,
++    order: 35,
++    locale: NS,
++    inject: (sessionId): PromptInspectorFace => ({
++      available: async () => {
++        if (ctx.sessions.subagentAddress(sessionId) !== undefined) return false
++        if (ctx.sessions.binding(sessionId) === undefined) return false
++        const result = await ctx.remote.commands.list(sessionId)
++        return result.ok && result.value.some(entry => entry.name === COMMAND
++          && entry.description === 'Inspect the latest assembled system prompt for this session')
++      },
++      watchAvailability: (refresh) => {
++        const offCommands = ctx.remote.$on('commands/change', refresh)
++        const offPreset = ctx.remote.$on('agent-preset/selected', changed => {
++          if (changed === sessionId) refresh()
++        })
++        const offReset = ctx.on('connection/reset', refresh)
++        return () => { offCommands(); offPreset(); offReset() }
++      },
++      inspect: async (action): Promise<InspectorResult> => {
++        const result = await ctx.remote.commands.execute(sessionId, action === 'export' ? '/prompt-inspect export' : '/prompt-inspect', [])
++        if (!result.ok) return { status: 'failure' }
++        if (result.value === undefined) return { status: 'notAvailable' }
++        const reply = result.value.result
++        if (reply.kind === 'success' && typeof reply.text === 'string') return { status: 'ok', text: reply.text }
++        if (reply.text === 'No captured assembly yet. Run a turn in this session first.') return { status: 'empty' }
++        if (reply.text === 'Local export is disabled. Configure exportDirectory in the plugin overlay.') return { status: 'disabled' }
++        return { status: 'failure' }
++      },
++    }),
++  }, PromptInspector))
++}
+diff --git a/packages/client/ui-commands/tests/browser-plugin.client.spec.ts b/packages/client/ui-commands/tests/browser-plugin.client.spec.ts
+index 7adee98..977a6ee 100644
+--- a/packages/client/ui-commands/tests/browser-plugin.client.spec.ts
++++ b/packages/client/ui-commands/tests/browser-plugin.client.spec.ts
+@@ -7,13 +7,14 @@
+  * (HMR safety), and the service satisfies the frozen CommandUiContract.
+  */
+ import { Context } from '@deepseek-ai/cordis'
+-import { describe, expect, it, onTestFinished } from 'vitest'
++import { describe, expect, it, onTestFinished, vi } from 'vitest'
+ import { TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
+ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
+ import type { SessionId } from '@deepseek-ai/dsh-session/types'
+ import type { InputTriggerSource } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+ import type { CommandUiContract } from '../src/client/contract.ts'
+ import type { PopupSelectInjected } from '../src/client/PopupSelectView.tsx'
++import type { PromptInspectorFace } from '../src/client/PromptInspector.tsx'
+ import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
+ import { apply, CommandUiRuntime, inject } from '../src/client/index.ts'
+ 
+@@ -38,14 +39,21 @@ async function bench() {
+   await sessions.add({ id: 'child' })
+   sessions.retainFor(ctx, sid('s1'))
+   sessions.retainFor(ctx, { parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable' })
+-  const commandsRemote = { list: () => Promise.resolve({ ok: true as const, value: [] }) }
++  const list = vi.fn(async (_id: SessionId) => ({
++    ok: true as const, value: [] as { name: string; description: string }[],
++  }))
++  const execute = vi.fn<(_id: SessionId, _line: string, _args: readonly unknown[]) => Promise<unknown>>()
++  const commandsRemote = { list, execute }
+   // The service subscribes its cache-invalidation events on construction, so
+   // the Remote face needs `$on` even where this spec dispatches none.
+   ctx.provide('remote', { commands: commandsRemote, $on: () => () => {} })
+   ctx.provide('remote.commands', commandsRemote)
+   await ctx.plugin(SlotRegistry).await()
+   ctx.slots.register({
+-    name: 'root', children: { 'conversation.input.overlay': { kind: 'list', scope: 'session' } },
++    name: 'root', children: {
++      'conversation.input.overlay': { kind: 'list', scope: 'session' },
++      'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
++    },
+   } as never, (() => null) as never)
+   ctx.provide('locale', new LocaleRuntime(ctx))
+   const fiber = ctx.plugin({ inject: [...inject], apply })
+@@ -55,7 +63,7 @@ async function bench() {
+     const binding = sessions.binding(id) ?? sessions.retainFor(ctx, id).binding
+     return { ctx: binding.ctx, fiber: binding.ctx.fiber }
+   }
+-  return { ctx, fiber, sources, slots: ctx.slots, mint }
++  return { ctx, fiber, sources, slots: ctx.slots, mint, list, execute }
+ }
+ 
+ describe('apply', () => {
+@@ -97,3 +105,43 @@ describe('apply', () => {
+     expect(() => injectEntry(sid('ghost'))).toThrow(/resolved no scope/)
+   })
+ })
++
++it('registers the opt-in inspector in the native header slot and calls only fixed Session commands', async () => {
++  const { ctx, slots, fiber, list, execute } = await bench()
++  const item = slots.entries('conversation.session.header.utilities').find(entry => entry.options.id === 'prompt-inspect')
++  const bind = item!.inject as unknown as (id: SessionId) => PromptInspectorFace
++  const a = bind(sid('s1'))
++  expect(await a.available()).toBe(false)
++  const refresh = vi.fn()
++  const off = a.watchAvailability(refresh)
++  ctx.emit('connection/reset')
++  expect(refresh).toHaveBeenCalledTimes(1)
++  off()
++  ctx.emit('connection/reset')
++  expect(refresh).toHaveBeenCalledTimes(1)
++  list.mockResolvedValue({ ok: true, value: [{ name: 'prompt-inspect', description: 'Different plugin' }] })
++  expect(await a.available()).toBe(false)
++  list.mockResolvedValue({ ok: true, value: [{
++    name: 'prompt-inspect', description: 'Inspect the latest assembled system prompt for this session',
++  }] })
++  expect(await a.available()).toBe(true)
++  list.mockClear()
++  expect(await bind(sid('ghost')).available()).toBe(false)
++  expect(await bind(sid('child')).available()).toBe(false)
++  expect(list).not.toHaveBeenCalled()
++  expect(execute).not.toHaveBeenCalled()
++  execute.mockResolvedValueOnce({ ok: true, value: { result: { kind: 'error', text: 'No captured assembly yet. Run a turn in this session first.' } } })
++    .mockResolvedValueOnce({ ok: true, value: { result: { kind: 'success', text: 'fixture section → plugin' } } })
++    .mockResolvedValueOnce({ ok: true, value: { result: { kind: 'error', text: 'Local export is disabled. Configure exportDirectory in the plugin overlay.' } } })
++    .mockResolvedValueOnce({ ok: false, error: { message: '/private/unsafe-path' } })
++  expect(await a.inspect('summary')).toEqual({ status: 'empty' })
++  expect(await a.inspect('summary')).toEqual({ status: 'ok', text: 'fixture section → plugin' })
++  expect(await a.inspect('export')).toEqual({ status: 'disabled' })
++  expect(await a.inspect('export')).toEqual({ status: 'failure' })
++  expect(execute.mock.calls).toEqual([
++    [sid('s1'), '/prompt-inspect', []], [sid('s1'), '/prompt-inspect', []],
++    [sid('s1'), '/prompt-inspect export', []], [sid('s1'), '/prompt-inspect export', []],
++  ])
++  await fiber.dispose()
++  expect(slots.entries('conversation.session.header.utilities')).toHaveLength(0)
++})
+diff --git a/packages/core/system-prompt/tests/trace.spec.ts b/packages/core/system-prompt/tests/trace.spec.ts
+index 045421a..8534638 100644
+--- a/packages/core/system-prompt/tests/trace.spec.ts
++++ b/packages/core/system-prompt/tests/trace.spec.ts
+@@ -1,4 +1,4 @@
+-import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
++import { chmod, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import { Context } from '@deepseek-ai/cordis'
+@@ -178,3 +178,17 @@ it('attributes a short-circuit to the listener that actually ran', async () => {
+   expect(report.steps.map(step => [step.owner.plugin, step.phase])).toEqual([['replacement', 'return']])
+   expect(createReport(report).final[0]?.templateLineOrigins[0]?.owner?.plugin).toBe('replacement')
+ })
++
++it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not expose the export directory when an actual host write fails', async () => {
++  const { ctx, agent } = await harness()
++  const dir = await mkdtemp(join(tmpdir(), 'dsh-private-export-fixture-'))
++  cleanups.push(async () => { await chmod(dir, 0o700); await rm(dir, { recursive: true, force: true }) })
++  await chmod(dir, 0o500)
++  await ctx.plugin(inspector, { prepend: 'synthetic private body', append: '', exportDirectory: dir })
++  await ctx.systemPrompt.assemble({ scope: agent, session: agent.session })
++  const command = await ctx.commands.execute(agent, '/prompt-inspect export', [], new AbortController().signal)
++  expect(command?.result).toEqual({ kind: 'error', text: 'Unable to save the local prompt report. Check the host export configuration.' })
++  const events = JSON.stringify(agent.session.snapshotEvents())
++  expect(events).not.toContain(dir)
++  expect(events).not.toContain('synthetic private body')
++})
+diff --git a/scratch-plugin/prompt-inspector/index.ts b/scratch-plugin/prompt-inspector/index.ts
+index fdbb6e6..635d72c 100644
+--- a/scratch-plugin/prompt-inspector/index.ts
++++ b/scratch-plugin/prompt-inspector/index.ts
+@@ -59,7 +59,11 @@ export function apply(ctx: Context, config: Config): void {
+       }
+       signal.throwIfAborted()
+       const filename = `prompt-inspection-${randomUUID()}.json`
+-      await writeFile(join(directory, filename), JSON.stringify(createReport(report), null, 2) + '\n', { mode: 0o600, flag: 'wx' })
++      try {
++        await writeFile(join(directory, filename), JSON.stringify(createReport(report), null, 2) + '\n', { mode: 0o600, flag: 'wx' })
++      } catch {
++        return { kind: 'error', text: 'Unable to save the local prompt report. Check the host export configuration.' }
++      }
+       return { kind: 'success', text: `Local report saved: ${filename}. It may contain private prompt content.` }
+     },
+   }), 'prompt-inspector: command')
