@@ -5,6 +5,7 @@ DeepSeek Harness 的系统提示词组装检查器。可定位段落由哪个插
 当前以源码补丁交付，基于 DeepSeek Harness `0.2.3-alpha.3`（`841f76d3c51966375ebed9b25512ebce4ac02079`），不是可以直接安装的 npm 插件。
 
 - [正文阅读器：安装与技术备案](docs/web-prompt-reader.zh.md)
+- [已安装首个正文阅读器：导出与导航修补](patches/dsh-prompt-inspector-reader-followup.patch)
 - [原版安装说明](docs/install.zh.md)
 - [Web UI 技术备案](docs/web-ui.zh.md)
 - [正文阅读器完整源码补丁](patches/dsh-prompt-inspector-reader.patch)

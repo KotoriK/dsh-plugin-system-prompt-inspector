@@ -1,2 +1,3 @@
-1ab795bce77f7cdccf43b1a0ef361a9f7853712bd477006532e393bf11cfa31e  dsh-prompt-inspector-reader-upgrade.patch
-fa34039588cae615918a7a023589b2350d387bd8ab41eb0c922260e35be90242  dsh-prompt-inspector-reader.patch
+58b5724180b267e95ac4f4cea96fbffef50241bec3955c882079bf603ae0eda6  dsh-prompt-inspector-reader-followup.patch
+a5b4ef8fa5077292d6d2d3b038bdd163d9950c636256eef7bc205312b7e13964  dsh-prompt-inspector-reader-upgrade.patch
+5221b4c01eab1bb05bf7cd455658639aefb5b19d3cc84e0903821fe2eeddd6b4  dsh-prompt-inspector-reader.patch
