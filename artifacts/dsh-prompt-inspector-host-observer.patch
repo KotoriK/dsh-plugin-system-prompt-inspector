@@ -1,0 +1,363 @@
+diff --git a/packages/core/system-prompt/src/index.ts b/packages/core/system-prompt/src/index.ts
+index cadb8b8930a7c6cb35364142eb54269788af8553..0d784a69b35622d7605d300a487e452db5a08d03 100644
+--- a/packages/core/system-prompt/src/index.ts
++++ b/packages/core/system-prompt/src/index.ts
+@@ -16,6 +16,9 @@ import { assembleSystemAdmission, assertDistinctSections } from './admission.ts'
+ import { sectionAdmissionsDefinition } from './projection.ts'
+ import type { RenderedSection } from './admission.ts'
+ import type { SectionAdmissions } from './projection.ts'
++import { promptOwner, PromptTrace } from './trace.ts'
++import type { PromptOwner, PromptTraceListener } from './trace.ts'
++export type { PromptOwner, PromptTraceListener, PromptTraceReport } from './trace.ts'
+ 
+ declare module '@deepseek-ai/cordis' {
+   interface Context {
+@@ -105,6 +108,7 @@ export interface PromptSection {
+  */
+ interface SectionRegistration {
+   readonly definition: PromptSection
++  readonly owner: PromptOwner
+   /** Undefined while live; otherwise the service-local disposal order. */
+   disposedAt?: number
+ }
+@@ -500,6 +504,18 @@ export class SystemPrompt extends Service {
+     scope => new PromptLayer(scope),
+     () => { this.ctx.emit('system-prompt/change') },
+   )
++  private readonly traceState = {
++    listeners: new Set<PromptTraceListener>(),
++    sequence: 0,
++    variableOwners: new WeakMap<(context: AssembleContext) => string | undefined, PromptOwner>(),
++  }
++
++  /** Observe successful assembly for live Sessions. The callback is local, synchronous and read-only. */
++  observeAssembly(listener: PromptTraceListener): () => void {
++    this.traceState.listeners.add(listener)
++    return () => { this.traceState.listeners.delete(listener) }
++  }
++
+   private readonly toolOrder: string[] | undefined
+   /** Orders disposals without retaining dead registrations in the shared registry. */
+   private readonly retirementOrder = { next: 0 }
+@@ -551,7 +567,7 @@ export class SystemPrompt extends Service {
+     if (section.retirement?.trim().length === 0) {
+       throw new TypeError(`retirement for prompt section "${section.name}" requires nonempty literal text`)
+     }
+-    const registration: SectionRegistration = { definition: section }
++    const registration: SectionRegistration = { definition: section, owner: promptOwner(this.ctx) }
+     const retirementOrder = this.retirementOrder
+     return this.layers.effect(this.ctx, (layer) => {
+       const registrations = layer.sections.get(section.name) ?? []
+@@ -641,9 +657,11 @@ export class SystemPrompt extends Service {
+     if (!VARIABLE_NAME.test(name)) {
+       throw new Error(`invalid prompt variable name "${name}" (must match ${String(VARIABLE_NAME)})`)
+     }
++    const registered = (context: AssembleContext) => provider(context)
++    this.traceState.variableOwners.set(registered, promptOwner(this.ctx))
+     return this.layers.effect(
+       this.ctx,
+-      layer => layer.variables.insert(name, provider),
++      layer => layer.variables.insert(name, registered),
+       { label: 'systemPrompt.variable()' },
+     )
+   }
+@@ -695,6 +713,10 @@ export class SystemPrompt extends Service {
+ 
+     // Committed names and provider values are captured before the waterfall can yield.
+     const session = context.session
++    const observing = session !== undefined && this.traceState.listeners.size > 0
++    const sequence = observing ? ++this.traceState.sequence : 0
++    const sectionOwners = observing ? new Map<string, PromptOwner>() : undefined
++    const variableOwners = observing ? new Map<string, PromptOwner>() : undefined
+     const committed = session === undefined ? undefined : this.admission.stateOf(session)
+     const retained = context.session === undefined
+       ? new Map<string, SectionRegistration[]>()
+@@ -710,7 +732,10 @@ export class SystemPrompt extends Service {
+       for (const [name, registrations] of layer.sections) {
+         const inherited = visibleRegistrations.get(name) ?? []
+         visibleRegistrations.set(name, inherited.concat(registrations))
+-        for (const registration of registrations) sectionByName.set(name, registration.definition)
++        for (const registration of registrations) {
++          sectionByName.set(name, registration.definition)
++          sectionOwners?.set(name, registration.owner)
++        }
+       }
+     }
+     for (const [name, registrations] of visibleRegistrations) {
+@@ -719,25 +744,27 @@ export class SystemPrompt extends Service {
+ 
+     const admittedNames = new Set(committed?.sections.map(section => section.name))
+     for (const [name, registrations] of retained) {
+-      let retiredDefinition: PromptSection | undefined
++      let retiredRegistration: SectionRegistration | undefined
+       let lastDisposal = -1
+       for (const registration of registrations) {
+         const disposedAt = registration.disposedAt
+         if (disposedAt === undefined) {
+           // Any live owner keeps the logical source active, regardless of other disposals.
+-          retiredDefinition = undefined
++          retiredRegistration = undefined
+           break
+         }
+         if (disposedAt > lastDisposal) {
+-          retiredDefinition = registration.definition
++          retiredRegistration = registration
+           lastDisposal = disposedAt
+         }
+       }
+-      if (retiredDefinition === undefined) continue
++      if (retiredRegistration === undefined) continue
+       if (!admittedNames.has(name)) {
+         retained.delete(name)
+         continue
+       }
++      const retiredDefinition = retiredRegistration.definition
++      sectionOwners?.set(name, retiredRegistration.owner)
+       sectionByName.set(name, {
+         name,
+         order: retiredDefinition.order,
+@@ -752,6 +779,8 @@ export class SystemPrompt extends Service {
+     for (const layer of visibleLayers) {
+       for (const [name, provider] of layer.variables.entries()) {
+         variables[name] = provider(context)
++        const owner = variableOwners === undefined ? undefined : this.traceState.variableOwners.get(provider)
++        if (owner !== undefined) variableOwners?.set(name, owner)
+       }
+     }
+     const contextByName = this.layers.merge(scope, layer => layer.contexts)
+@@ -796,10 +825,15 @@ export class SystemPrompt extends Service {
+       .sort((a, b) => a.order - b.order)
+       .map(entry => resolveContext(entry, context))
+     const assembly: PromptPresentation = { sections, contexts, variables }
+-    const transformed = await this.ctx.waterfall(
+-      scopeTarget(this, scope), 'system-prompt/assemble', assembly, context,
+-      () => Promise.resolve(assembly),
+-    )
++    const target = scopeTarget(this, scope)
++    const trace = observing ? new PromptTrace(assembly) : undefined
++    const base = () => Promise.resolve(assembly)
++    const transformed = trace === undefined
++      ? await this.ctx.waterfall(target, 'system-prompt/assemble', assembly, context, base)
++      : await this.ctx.events.waterfallObserved(
++        [target, 'system-prompt/assemble', assembly, context, base],
++        (owner, invoke, next) => trace.around(promptOwner(owner), assembly, invoke, next),
++      ) as PromptPresentation
+ 
+     const presentation: PromptPresentation = {
+       ...transformed,
+@@ -828,6 +862,16 @@ export class SystemPrompt extends Service {
+       }
+     })
+     assertDistinctSections(renderedSections)
++    if (trace !== undefined && sectionOwners !== undefined && variableOwners !== undefined) {
++      try {
++        const rendered = new Map(renderedSections.map(section => [section.name, section.kind === 'retired' ? section.notice : section.text]))
++        const report = trace.finish(sequence, transformed, presentation, sectionOwners, variableOwners,
++          completeSection !== undefined, rendered)
++        for (const listener of this.traceState.listeners) {
++          try { listener(context, structuredClone(report)) } catch { /* Diagnostics cannot veto assembly. */ }
++        }
++      } catch { /* Diagnostics cannot veto assembly. */ }
++    }
+     return { ...presentation, tools, systemUpdates: retry => this.systemUpdates(session, renderedSections, retry) }
+   }
+ 
+diff --git a/packages/core/system-prompt/src/trace.ts b/packages/core/system-prompt/src/trace.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..56b9abe3d73b12c610bfa6b11f14a59c331915a8
+--- /dev/null
++++ b/packages/core/system-prompt/src/trace.ts
+@@ -0,0 +1,131 @@
++/** Ephemeral system-prompt provenance. This is not session or model data. */
++import type { Context } from '@deepseek-ai/cordis'
++import type { AssembledSection, AssembleContext, PromptPresentation } from './index.ts'
++
++export interface PromptOwner {
++  readonly plugin: string
++  readonly fiber: number | null
++}
++
++export interface PromptTraceDelta {
++  readonly name: string
++  readonly before?: AssembledSection
++  readonly after?: AssembledSection
++}
++
++export interface PromptTraceStep {
++  readonly owner: PromptOwner
++  readonly phase: 'before-next' | 'return' | 'finalize'
++  readonly sections: readonly PromptTraceDelta[]
++  /** Names only; unreferenced variable values must not leave the trace collector. */
++  readonly variables: readonly string[]
++}
++
++export interface PromptTraceReport {
++  readonly sequence: number
++  readonly registered: readonly { section: AssembledSection, owner: PromptOwner }[]
++  readonly variables: readonly { name: string, owner: PromptOwner }[]
++  readonly steps: readonly PromptTraceStep[]
++  readonly final: readonly { section: AssembledSection, rendered: string | null }[]
++  readonly complete: boolean
++  /** Trace was cut short by its resource budget or an unreadable intermediate state. */
++  readonly truncated: boolean
++}
++
++export type PromptTraceListener = (context: AssembleContext, report: PromptTraceReport) => void
++
++export function promptOwner(ctx: Context): PromptOwner {
++  const fiber = ctx.fiber
++  return { plugin: fiber.name, fiber: fiber.uid }
++}
++
++type Snapshot = Pick<PromptPresentation, 'sections' | 'variables'>
++
++export class PromptTrace {
++  private readonly steps: PromptTraceStep[] = []
++  private spent = 0
++  private truncated = false
++  private readonly initial: Snapshot | undefined
++
++  constructor(input: PromptPresentation) {
++    this.initial = this.snapshot(input)
++  }
++
++  private snapshot(input: PromptPresentation): Snapshot | undefined {
++    if (this.truncated) return undefined
++    try {
++      const sections = input.sections.map(section => ({
++        name: section.name, order: section.order, text: section.text,
++        ...(section.interpolate === undefined ? {} : { interpolate: section.interpolate }),
++        ...(section.complete === undefined ? {} : { complete: section.complete }),
++        ...(section.replacement === undefined ? {} : { replacement: section.replacement }),
++        ...(section.retire === undefined ? {} : { retire: section.retire }),
++      }))
++      this.spent += sections.reduce((sum, section) => sum + section.text.length + section.name.length + 64, 0)
++      const variables = { ...input.variables }
++      this.spent += Object.entries(variables).reduce((sum, [name, value]) => sum + name.length + (value?.length ?? 0) + 32, 0)
++      if (this.spent > 8_000_000) {
++        this.truncated = true
++        return undefined
++      }
++      return { sections, variables }
++    } catch {
++      this.truncated = true
++      return undefined
++    }
++  }
++
++  private record(owner: PromptOwner, phase: PromptTraceStep['phase'], before: Snapshot | undefined, after: Snapshot | undefined): void {
++    if (!before || !after) return
++    const left = new Map(before.sections.map(section => [section.name, section]))
++    const right = new Map(after.sections.map(section => [section.name, section]))
++    const names = new Set([...left.keys(), ...right.keys()])
++    const sections: PromptTraceDelta[] = []
++    for (const name of names) {
++      const a = left.get(name)
++      const b = right.get(name)
++      if (JSON.stringify(a) !== JSON.stringify(b)) sections.push({ name, ...(a === undefined ? {} : { before: a }), ...(b === undefined ? {} : { after: b }) })
++    }
++    const variables = [...new Set([...Object.keys(before.variables), ...Object.keys(after.variables)])]
++      .filter(name => Object.hasOwn(before.variables, name) !== Object.hasOwn(after.variables, name)
++        || before.variables[name] !== after.variables[name])
++    if (sections.length > 0 || variables.length > 0) this.steps.push({ owner, phase, sections, variables })
++  }
++
++  async around(owner: PromptOwner, input: PromptPresentation, invoke: (next: () => Promise<PromptPresentation>) => Promise<PromptPresentation>, next: () => Promise<PromptPresentation>): Promise<PromptPresentation> {
++    let baseline = this.snapshot(input)
++    const result = await invoke(async () => {
++      this.record(owner, 'before-next', baseline, this.snapshot(input))
++      try {
++        const inner = await next()
++        baseline = this.snapshot(inner)
++        return inner
++      } catch (error) {
++        // If an outer listener catches a failure, do not blame it for in-place mutations made by the failed inner chain.
++        this.truncated = true
++        throw error
++      }
++    })
++    this.record(owner, 'return', baseline, this.snapshot(result))
++    return result
++  }
++
++  finish(
++    sequence: number, transformed: PromptPresentation, presentation: PromptPresentation,
++    sectionOwners: ReadonlyMap<string, PromptOwner>, variableOwners: ReadonlyMap<string, PromptOwner>,
++    complete: boolean, rendered: ReadonlyMap<string, string>,
++  ): PromptTraceReport {
++    const host = { plugin: 'dsh-system-prompt (finalize)', fiber: null }
++    const final = this.snapshot(presentation)
++    this.record(host, 'finalize', this.snapshot(transformed), final)
++    return {
++      sequence,
++      registered: (this.initial?.sections ?? []).map(section => ({ section, owner: sectionOwners.get(section.name) ?? host })),
++      variables: [...variableOwners].map(([name, owner]) => ({ name, owner })),
++      steps: this.steps,
++      final: (final?.sections ?? []).map(section => ({ section, rendered: rendered.get(section.name) ?? null })),
++      complete,
++      truncated: this.truncated,
++    }
++  }
++}
+diff --git a/vendor/cordis/src/events.ts b/vendor/cordis/src/events.ts
+index f0dc92fbe2387e70afeb4db0d4c74d4503cf9ef2..2a28e1b09e3921698b9f37c6d6ad7e77a2299d64 100644
+--- a/vendor/cordis/src/events.ts
++++ b/vendor/cordis/src/events.ts
+@@ -159,17 +159,21 @@ export class EventsService {
+     })
+   }
+ 
+-  private _resolve(type: string, args: any[]) {
++  private _resolveHooks(type: string, args: any[]) {
+     const thisArg = typeof args[0] === 'object' || typeof args[0] === 'function' ? args.shift() : null
+     const name: string | symbol = args.shift()
+     if ((typeof name !== 'string' || !name.startsWith('internal/')) && this._hooks['internal/dispatch']?.length) {
+       this.emit('internal/dispatch', type, name, args, thisArg)
+     }
+     const filter = thisArg?.[Context.filter]
+-    const callbacks = (this._hooks[name] || [])
++    const hooks = (this._hooks[name] || [])
+       .filter(hook => hook.global || !filter || filter.call(thisArg, hook.ctx))
+-      .map(hook => hook.callback)
+-    return [thisArg, callbacks, name] as const
++    return [thisArg, hooks, name] as const
++  }
++
++  private _resolve(type: string, args: any[]) {
++    const [receiver, hooks, name] = this._resolveHooks(type, args)
++    return [receiver, hooks.map(hook => hook.callback), name] as const
+   }
+ 
+   /**
+@@ -248,18 +252,27 @@ export class EventsService {
+    * @returns the outermost listener's return value.
+    */
+   waterfall(...args: any[]) {
+-    const [thisArg, callbacks] = this._resolve('waterfall', args)
++    return this.waterfallObserved(args)
++  }
++
++  /** Run the normal waterfall with optional host instrumentation at each listener boundary. */
++  waterfallObserved(
++    args: any[],
++    observe?: (owner: Context, invoke: (next: () => any) => any, next: () => any) => any,
++  ) {
++    const [thisArg, hooks] = this._resolveHooks('waterfall', args)
+     const inner = args.pop()
+     const dispatch = () => {
+-      const callback = callbacks.shift()
+-      if (!callback) return inner()
++      const hook = hooks.shift()
++      if (!hook) return inner()
+       let called = false
+       const next = () => {
+         if (called) throw new Error('next() called multiple times')
+         called = true
+         return dispatch()
+       }
+-      return Reflect.apply(callback, thisArg, [...args, next])
++      const invoke = (continuation: () => any) => Reflect.apply(hook.callback, thisArg, [...args, continuation])
++      return observe === undefined ? invoke(next) : observe(hook.ctx, invoke, next)
+     }
+     return dispatch()
+   }

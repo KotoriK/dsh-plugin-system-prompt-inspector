@@ -1,0 +1,38 @@
+{
+  "name": "@kotorik/dsh-plugin-system-prompt-inspector",
+  "version": "0.1.0",
+  "description": "Read-only prompt inspection for DeepSeek Harness Web",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "LICENSE",
+    "README.md",
+    "cordis.example.yml"
+  ],
+  "engines": {
+    "node": ">=24",
+    "dsh": "0.2.3-alpha.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KotoriK/dsh-plugin-system-prompt-inspector.git",
+    "directory": "plugin"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

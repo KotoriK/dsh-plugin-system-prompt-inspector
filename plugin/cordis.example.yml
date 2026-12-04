@@ -1,0 +1,8 @@
+# Enable using dsh web --patch <this-file> --no-open
+- insert:
+    - id: prompt-inspector
+      name: '@kotorik/dsh-plugin-system-prompt-inspector'
+      config:
+        prepend: ''
+        append: ''
+        exportDirectory: ''
