@@ -1,0 +1,583 @@
+diff --git a/apps/web/tests/prompt-inspector.e2e.ts b/apps/web/tests/prompt-inspector.e2e.ts
+index 323ce4b76e3e86e8add11da7be8b62116215e210..980719a7830040cb784e737c133a6b1e1035f26b 100644
+--- a/apps/web/tests/prompt-inspector.e2e.ts
++++ b/apps/web/tests/prompt-inspector.e2e.ts
+@@ -26,7 +26,10 @@ async function compilePanel(): Promise<{ script: string; css: string }> {
+       if (action === 'export') { api.exportCount++; return { status: 'ok', text: 'Local report saved: fixture.json' } }
+       api.count++
+       if (api.block) return new Promise(resolve => { api.release = resolve })
+-      return api.captured ? {status:'ok', text:'• persona: fixture-provider → fixture-hook\\n' + 'A'.repeat(800) + '\\n<img data-untrusted>'}
++      return api.captured ? {status:'document', data:{sequence:1,incomplete:false,uncertain:false,sections:[
++        {name:'persona',line:1,runs:[{source:'fixture-provider',text:'A'.repeat(800)+'<img data-untrusted>'}]},
++        {name:'policy',line:3,runs:[{source:'fixture-hook',text:'second paragraph'},{source:null,text:'ambiguous'}]},
++      ]}}
+         : {status:'empty'}
+     }
+     function Fixture() {
+@@ -62,7 +65,7 @@ type BrowserFixture = {
+   reload?: () => void; release?: (value: { status: 'ok'; text: string }) => void
+ }
+ 
+-it('renders a session-scoped inspector on 390px and wide Chromium without inline prompt or implicit export', async () => {
++it('renders escaped prompt with source highlights, navigation and scoped export on 390px and wide Chromium', async () => {
+   const { script, css } = await compilePanel()
+   const browser = await chromium.launch({
+     headless: true,
+@@ -90,8 +93,17 @@ it('renders a session-scoped inspector on 390px and wide Chromium without inline
+     await dialog.getByText('No assembly captured yet.', { exact: false }).waitFor()
+     expect(await dialog.getByRole('button', { name: 'Export diff' }).isDisabled()).toBe(true)
+     await page.evaluate(() => { (window as unknown as { fixture: BrowserFixture }).fixture.captured = true })
+-    await dialog.getByRole('button', { name: 'Refresh summary' }).click()
+-    await dialog.getByText('fixture-provider', { exact: false }).waitFor()
++    await dialog.getByRole('button', { name: 'Refresh prompt' }).click()
++    await dialog.locator('[data-prompt-document]').waitFor()
++    await dialog.getByRole('list', {name: 'Prompt sources'}).getByText('fixture-provider').waitFor()
++    await dialog.getByRole('navigation', { name: 'Prompt overview' }).getByRole('button', { name: '3 · policy' }).click()
++    await expect.poll(() => page.evaluate(() => document.activeElement?.textContent?.includes('policy'))).toBe(true)
++    await dialog.getByLabel('Jump to section').selectOption('0')
++    await expect.poll(() => page.evaluate(() => document.activeElement?.textContent?.includes('persona'))).toBe(true)
++    expect(await dialog.getByText('<img data-untrusted>', { exact: false }).count()).toBe(1)
++    const a = await dialog.getByText('A'.repeat(800), { exact: false }).evaluate(el => getComputedStyle(el.parentElement!).borderInlineStartColor)
++    const b = await dialog.getByText('second paragraph', { exact: true }).evaluate(el => getComputedStyle(el.parentElement!).borderInlineStartColor)
++    expect(a).not.toEqual(b)
+     expect(await dialog.locator('[data-untrusted]').count()).toBe(0)
+     expect(await dialog.evaluate(el => el.getBoundingClientRect().width)).toBeLessThanOrEqual(width)
+     await dialog.getByRole('button', { name: 'Export diff' }).click()
+diff --git a/packages/client/ui-commands/src/client/PromptDocument.tsx b/packages/client/ui-commands/src/client/PromptDocument.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e70a24d11560b94e20c079769f26aed00368f8f5
+--- /dev/null
++++ b/packages/client/ui-commands/src/client/PromptDocument.tsx
+@@ -0,0 +1,81 @@
++import { useId, useRef, useState } from 'react'
++import type { CSSProperties } from 'react'
++import css from './PromptInspector.module.css'
++
++export interface PromptDocumentData {
++  sequence: number
++  incomplete: boolean
++  uncertain: boolean
++  sections: { name: string; line: number; runs: { source: string | null; text: string }[] }[]
++}
++
++export type DocumentKey = 'sources' | 'unknown' | 'jump' | 'overview' | 'incomplete' | 'uncertain' | 'noText'
++
++const hue = (value: string): number => {
++  let hash = 2166136261
++  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619)
++  return (hash >>> 0) % 360
++}
++
++function tint(source: string | null): CSSProperties | undefined {
++  // Labels remain primary; colors supplement them. Neutral hatching is not a source.
++  return source === null ? undefined : { '--prompt-source': `hsl(${hue(source)} 65% 55%)` } as CSSProperties
++}
++
++export function PromptDocument({ data, t }: { data: PromptDocumentData; t: (key: DocumentKey) => string }) {
++  const id = useId()
++  const sections = useRef(new Map<number, HTMLElement>())
++  const [selected, select] = useState(0)
++  const sources = new Set(data.sections.flatMap(section => section.runs.map(run => run.source)))
++  const jump = (index: number) => {
++    select(index)
++    const el = sections.current.get(index)
++    el?.scrollIntoView({ block: 'start', behavior: 'instant' })
++    el?.focus({ preventScroll: true })
++  }
++  return <div className={css.reader} data-prompt-document="">
++    {data.incomplete && <p role="status">{t('incomplete')}</p>}
++    {data.uncertain && <p role="status">{t('uncertain')}</p>}
++    {data.sections.length === 0 ? <p>{t('noText')}</p> : <>
++      <label className={css.jump} htmlFor={id}>{t('jump')}
++        <select id={id} value={selected} onChange={event => jump(Number(event.currentTarget.value))}>
++          {data.sections.map((section, i) => <option value={i} key={i}>{section.line} · {section.name}</option>)}
++        </select>
++      </label>
++      <ul className={css.legend} aria-label={t('sources')}>
++        {[...sources].map((source, i) => <li key={i}><i aria-hidden="true" className={css.swatch} style={tint(source)} />{source ?? t('unknown')}</li>)}
++      </ul>
++      <div className={css.editor}>
++        <div className={css.scroll} onScroll={event => {
++          const top = event.currentTarget.getBoundingClientRect().top
++          for (const [index, section] of sections.current) {
++            if (section.getBoundingClientRect().bottom > top + 10) { select(index); break }
++          }
++        }}>
++          {data.sections.map((section, i) => <section className={css.section} key={i} tabIndex={-1}
++            aria-labelledby={`${id}-section-${i}`} ref={el => {
++              if (el === null) sections.current.delete(i)
++              else sections.current.set(i, el)
++            }}>
++            <h3 id={`${id}-section-${i}`}><span>{section.line}</span>{section.name}</h3>
++            {section.runs.map((run, r) => <div className={css.run} style={tint(run.source)} key={r}>
++              <div className={css.source}>{run.source ?? t('unknown')}</div>
++              <pre>{run.text}</pre>
++            </div>)}
++          </section>)}
++        </div>
++        <nav className={css.rail} aria-label={t('overview')}>
++          {data.sections.map((section, i) => <button key={i} type="button"
++            title={section.name} aria-label={`${section.line} · ${section.name}`}
++            aria-current={i === selected ? 'location' : undefined}
++            onClick={() => jump(i)}
++            style={{ flexGrow: Math.max(1, Math.min(80, (data.sections[i + 1]?.line ?? section.line + 5) - section.line)) }}>
++            {section.runs.map((run, r) => <i key={r} aria-hidden="true" style={{
++              ...tint(run.source), flexGrow: Math.max(1, (run.text.match(/\n/g)?.length ?? 0) + 1),
++            }} />)}
++          </button>)}
++        </nav>
++      </div>
++    </>}
++  </div>
++}
+diff --git a/packages/client/ui-commands/src/client/PromptInspector.module.css b/packages/client/ui-commands/src/client/PromptInspector.module.css
+index fcef7a00260b772309da9069874efa7205369284..e2f981e396da93a75cdc976aa6904bb9fe1344e1 100644
+--- a/packages/client/ui-commands/src/client/PromptInspector.module.css
++++ b/packages/client/ui-commands/src/client/PromptInspector.module.css
+@@ -30,3 +30,32 @@
+   border-radius: 8px;
+   background: var(--dsw-alias-bg-layer-1);
+ }
++
++.dialog { width: min(62rem, 100%); }
++.reader { display: grid; gap: 10px; min-width: 0; }
++.jump { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
++.jump select {
++  min-width: 0; max-width: 100%; padding: 5px 8px; font: inherit;
++  color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1);
++}
++.legend { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 0.82em; max-height: 4.5rem; overflow: auto; }
++.legend li { display: inline-flex; gap: 5px; align-items: baseline; min-width: 0; }
++.swatch { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--prompt-source, currentColor); }
++.editor { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
++.scroll, .rail { max-height: min(50dvh, 34rem); overflow: auto; overscroll-behavior: contain; }
++.scroll { border-radius: 8px; padding: 8px; background: var(--dsw-alias-bg-layer-1); }
++.section + .section { margin-top: 14px; }
++.section h3 { font: inherit; font-weight: 600; margin: 0 0 4px; }
++.section h3 span { color: var(--dsw-alias-label-secondary); margin-inline-end: 9px; font-variant-numeric: tabular-nums; }
++.run { --accent: var(--prompt-source, currentColor); border-inline-start: 3px solid var(--accent); padding: 4px 8px; margin-block: 3px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
++.run:not([style]) { border-inline-start-style: dotted; }
++.source { color: var(--dsw-alias-label-secondary); font-size: 0.78em; }
++.run pre { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.88em/1.48 ui-monospace, monospace; }
++.rail { display: flex; flex-direction: column; gap: 2px; padding: 3px; width: 26px; border-radius: 5px; background: var(--dsw-alias-bg-layer-1); }
++.rail button { display: flex; flex-direction: column; flex-shrink: 0; min-height: 12px; padding: 1px; background: transparent; border: 1px solid transparent; border-radius: 3px; cursor: pointer; }
++.rail button:focus-visible, .rail button[aria-current] { border-color: var(--dsw-alias-label-primary); outline-offset: 0; }
++.rail i { min-height: 1px; background: var(--prompt-source, currentColor); opacity: 0.75; }
++@media (pointer: coarse) {
++  .rail { display: none; }
++  .editor { grid-template-columns: minmax(0, 1fr); }
++}
+diff --git a/packages/client/ui-commands/src/client/PromptInspector.tsx b/packages/client/ui-commands/src/client/PromptInspector.tsx
+index 11dc1a36628f6c11795bf53cd41ccfb980c210fe..5ff7a27e918526ab2cc8153d56d298030a213f88 100644
+--- a/packages/client/ui-commands/src/client/PromptInspector.tsx
++++ b/packages/client/ui-commands/src/client/PromptInspector.tsx
+@@ -3,6 +3,7 @@ import { Button, IconInspectOutlineRegular, Modal, Tooltip } from '@deepseek-ai/
+ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
++import { PromptDocument, type PromptDocumentData } from './PromptDocument.tsx'
+ import css from './PromptInspector.module.css'
+ 
+ export const NS = 'promptInspector'
+@@ -10,7 +11,7 @@ export const en = {
+   title: 'System prompt inspector',
+   description: 'See who contributed to the latest assembly for this conversation. This is not the request sent to the model.',
+   close: 'Close',
+-  refresh: 'Refresh summary',
++  refresh: 'Refresh prompt',
+   export: 'Export diff',
+   confirm: 'Save on DSH host',
+   cancel: 'Cancel',
+@@ -20,13 +21,20 @@ export const en = {
+   empty: 'No assembly captured yet. Run a turn in this conversation, then refresh.',
+   disabled: 'Export is disabled. Configure exportDirectory on the DSH host.',
+   notAvailable: 'The inspector is no longer available in this conversation.',
++  sources: 'Prompt sources',
++  unknown: 'Unknown or mixed source',
++  jump: 'Jump to section',
++  overview: 'Prompt overview',
++  incomplete: 'This capture is incomplete. Some prompt text may be missing.',
++  uncertain: 'This capture does not have reliable line attribution.',
++  noText: 'No active prompt text in this capture.',
+   localOnly: 'To change the text at the beginning or end, edit prepend and append in the host plugin configuration.',
+ } as const
+ export const zh: Record<keyof typeof en, string> = {
+   title: '系统提示词检查',
+   description: '查看当前会话最近一次组装的段落来源。这不代表模型实际收到的请求内容。',
+   close: '关闭',
+-  refresh: '刷新摘要',
++  refresh: '刷新提示词',
+   export: '导出差异',
+   confirm: '保存到 DSH 主机',
+   cancel: '取消',
+@@ -36,6 +44,13 @@ export const zh: Record<keyof typeof en, string> = {
+   empty: '还没有组装记录。请先在当前会话运行一轮，再刷新。',
+   disabled: '导出未开启。请在 DSH 主机配置 exportDirectory。',
+   notAvailable: '当前会话已无法使用检查器。',
++  sources: '提示词来源',
++  unknown: '来源未确定或混合',
++  jump: '跳到段落',
++  overview: '提示词导航条',
++  incomplete: '这次捕获不完整，部分提示词可能缺失。',
++  uncertain: '这次捕获无法可靠标注逐行来源。',
++  noText: '这次捕获没有生效的提示词正文。',
+   localOnly: '如需修改首尾文字，请在宿主插件配置中编辑 prepend 和 append。',
+ }
+ 
+@@ -46,12 +61,13 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+ export type InspectorAction = 'summary' | 'export'
+ export type InspectorResult =
+   | { status: 'ok'; text: string }
++  | { status: 'document'; data: PromptDocumentData }
+   | { status: 'empty' | 'disabled' | 'notAvailable' | 'failure' }
+ 
+ export interface PromptInspectorFace {
+   readonly available: () => Promise<boolean>
+   readonly watchAvailability: (refresh: () => void) => () => void
+-  readonly inspect: (action: InspectorAction) => Promise<InspectorResult>
++  readonly inspect: (action: InspectorAction, signal: AbortSignal) => Promise<InspectorResult>
+ }
+ 
+ type Props = PropsRuntime<'conversation.session.header.utilities'> & PropsLocale<typeof NS> & InjectFace<PromptInspectorFace>
+@@ -72,12 +88,13 @@ function InspectorForSession({ available, watchAvailability, inspect, t }: Props
+   const [summary, setSummary] = useState<InspectorResult>()
+   const [notice, setNotice] = useState<InspectorResult>()
+   const [pending, setPending] = useState<InspectorAction>()
+-  const active = useRef<symbol | null>(null)
++  const active = useRef<AbortController | null>(null)
+   const cancelButton = useRef<HTMLButtonElement>(null)
+   const exportButton = useRef<HTMLButtonElement>(null)
+   const noticeId = useId()
+ 
+   function clear() {
++    active.current?.abort()
+     active.current = null
+     setOpen(false)
+     setConfirm(false)
+@@ -103,19 +120,19 @@ function InspectorForSession({ available, watchAvailability, inspect, t }: Props
+       setVisible(false)
+       refresh()
+     })
+-    return () => { live = false; active.current = null; unwatch() }
++    return () => { live = false; active.current?.abort(); active.current = null; unwatch() }
+   }, [available, watchAvailability])
+ 
+   useEffect(() => { if (confirm) cancelButton.current?.focus() }, [confirm])
+ 
+   function run(action: InspectorAction): void {
+     if (active.current !== null) return
+-    const token = Symbol(action)
++    const token = new AbortController()
+     active.current = token
+     setConfirm(false)
+     setPending(action)
+     if (action === 'export') setNotice(undefined)
+-    void Promise.resolve().then(() => active.current === token ? inspect(action) : undefined)
++    void Promise.resolve().then(() => active.current === token ? inspect(action, token.signal) : undefined)
+       .catch((): InspectorResult => ({ status: 'failure' })).then(result => {
+       if (result === undefined || active.current !== token) return
+       active.current = null
+@@ -137,12 +154,14 @@ function InspectorForSession({ available, watchAvailability, inspect, t }: Props
+       className={css.dialog ?? ""} contentClassName={css.content ?? ""}>
+       <div className={css.body} aria-busy={pending !== undefined}>
+         {pending === 'summary' && <p role="status">{t('loading')}</p>}
+-        {pending !== 'summary' && summary && (summary.status === 'ok'
+-          ? <pre className={css.summary}>{summary.text}</pre> : <p role="status">{t(summary.status)}</p>)}
++        {pending !== 'summary' && summary && (summary.status === 'document'
++          ? <PromptDocument key={summary.data.sequence} data={summary.data} t={t} />
++          : summary.status === 'ok' ? <pre className={css.summary}>{summary.text}</pre>
++          : <p role="status">{t(summary.status)}</p>)}
+         <p className={css.hint}>{t('localOnly')}</p>
+         <div className={css.actions}>
+           <Button type="button" size="sm" disabled={pending !== undefined || confirm} onClick={() => run('summary')}>{t('refresh')}</Button>
+-          {!confirm && <Button ref={exportButton} type="button" size="sm" disabled={pending !== undefined || summary?.status !== 'ok'}
++          {!confirm && <Button ref={exportButton} type="button" size="sm" disabled={pending !== undefined || summary?.status !== 'ok' && summary?.status !== 'document'}
+             onClick={() => { setNotice(undefined); setConfirm(true) }}>{t('export')}</Button>}
+         </div>
+         {confirm && <div className={css.confirm} role="group" aria-describedby={noticeId}>
+@@ -156,7 +175,7 @@ function InspectorForSession({ available, watchAvailability, inspect, t }: Props
+           </div>
+         </div>}
+         {pending === 'export' && <p role="status">{t('loading')}</p>}
+-        {notice && <p role="status">{notice.status === 'ok' ? notice.text : t(notice.status)}</p>}
++        {notice && notice.status !== 'document' && <p role="status">{notice.status === 'ok' ? notice.text : t(notice.status)}</p>}
+       </div>
+     </Modal>
+   </>
+diff --git a/packages/client/ui-commands/src/client/prompt-inspector-slot.ts b/packages/client/ui-commands/src/client/prompt-inspector-slot.ts
+index 343a5eb538b94ac1b21120c3647efb1fbea81984..9d01174b624966d63099c22302bc9ff1f91d813e 100644
+--- a/packages/client/ui-commands/src/client/prompt-inspector-slot.ts
++++ b/packages/client/ui-commands/src/client/prompt-inspector-slot.ts
+@@ -4,11 +4,12 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
+ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
++import type { PromptDocumentData } from './PromptDocument.tsx'
+ import { en, zh, NS, PromptInspector, type InspectorResult, type PromptInspectorFace } from './PromptInspector.tsx'
+ 
+ const COMMAND = 'prompt-inspect'
+ 
+-/** Optional feature of the command surface. There is no separate RPC or URL. */
++/** Optional header contribution; raw prompt bypasses command-result logging. */
+ export function mountPromptInspector(ctx: Context): void {
+   ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'prompt-inspector: dictionaries')
+   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+@@ -32,7 +33,21 @@ export function mountPromptInspector(ctx: Context): void {
+         const offReset = ctx.on('connection/reset', refresh)
+         return () => { offCommands(); offPreset(); offReset() }
+       },
+-      inspect: async (action): Promise<InspectorResult> => {
++      inspect: async (action, signal): Promise<InspectorResult> => {
++        if (action === 'summary') {
++          const query = new URLSearchParams({ sessionId })
++          const response = await fetch(`api/prompt-inspector.document?${query}`, {
++            signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
++          })
++          if (response.status === 204) return { status: 'empty' }
++          if (response.status === 403) return { status: 'notAvailable' }
++          if (response.ok && response.headers.get('content-type')?.startsWith('application/json')) {
++            return { status: 'document', data: await response.json() as PromptDocumentData }
++          }
++          // An older inspector host can still provide the prior metadata-only summary.
++          if (response.status !== 404) return { status: 'failure' }
++          signal.throwIfAborted()
++        }
+         const result = await ctx.remote.commands.execute(sessionId, action === 'export' ? '/prompt-inspect export' : '/prompt-inspect', [])
+         if (!result.ok) return { status: 'failure' }
+         if (result.value === undefined) return { status: 'notAvailable' }
+diff --git a/packages/client/ui-commands/tests/browser-plugin.client.spec.ts b/packages/client/ui-commands/tests/browser-plugin.client.spec.ts
+index 977a6ee6c3c8cc8afee0dd1ff1229c2ba820e8ac..d0eb872e598cb4fa737e73f20dadb91c04bc9f4c 100644
+--- a/packages/client/ui-commands/tests/browser-plugin.client.spec.ts
++++ b/packages/client/ui-commands/tests/browser-plugin.client.spec.ts
+@@ -106,7 +106,7 @@ describe('apply', () => {
+   })
+ })
+ 
+-it('registers the opt-in inspector in the native header slot and calls only fixed Session commands', async () => {
++it('registers the native header slot and reads prompt text without invoking a command', async () => {
+   const { ctx, slots, fiber, list, execute } = await bench()
+   const item = slots.entries('conversation.session.header.utilities').find(entry => entry.options.id === 'prompt-inspect')
+   const bind = item!.inject as unknown as (id: SessionId) => PromptInspectorFace
+@@ -130,16 +130,30 @@ it('registers the opt-in inspector in the native header slot and calls only fixe
+   expect(await bind(sid('child')).available()).toBe(false)
+   expect(list).not.toHaveBeenCalled()
+   expect(execute).not.toHaveBeenCalled()
+-  execute.mockResolvedValueOnce({ ok: true, value: { result: { kind: 'error', text: 'No captured assembly yet. Run a turn in this session first.' } } })
+-    .mockResolvedValueOnce({ ok: true, value: { result: { kind: 'success', text: 'fixture section → plugin' } } })
++  const signal = new AbortController().signal
++  const document = { sequence: 1, incomplete: false, uncertain: false,
++    sections: [{ name: 'fixture', line: 1, runs: [{ source: 'test', text: '<private fixture>' }] }] }
++  const fetcher = vi.spyOn(globalThis, 'fetch')
++    .mockResolvedValueOnce(new Response(null, { status: 204 }))
++    .mockResolvedValueOnce(Response.json(document))
++    .mockResolvedValueOnce(new Response(null, { status: 403 }))
++    .mockResolvedValueOnce(new Response(null, { status: 404 }))
++  onTestFinished(() => fetcher.mockRestore())
++  expect(await a.inspect('summary', signal)).toEqual({ status: 'empty' })
++  expect(await a.inspect('summary', signal)).toEqual({ status: 'document', data: document })
++  expect(await a.inspect('summary', signal)).toEqual({ status: 'notAvailable' })
++  expect(execute).not.toHaveBeenCalled()
++  expect(fetcher).toHaveBeenCalledWith('api/prompt-inspector.document?sessionId=s1', {
++    signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
++  })
++  execute.mockResolvedValueOnce({ ok: true, value: { result: { kind: 'success', text: 'fixture section → plugin' } } })
+     .mockResolvedValueOnce({ ok: true, value: { result: { kind: 'error', text: 'Local export is disabled. Configure exportDirectory in the plugin overlay.' } } })
+     .mockResolvedValueOnce({ ok: false, error: { message: '/private/unsafe-path' } })
+-  expect(await a.inspect('summary')).toEqual({ status: 'empty' })
+-  expect(await a.inspect('summary')).toEqual({ status: 'ok', text: 'fixture section → plugin' })
+-  expect(await a.inspect('export')).toEqual({ status: 'disabled' })
+-  expect(await a.inspect('export')).toEqual({ status: 'failure' })
++  expect(await a.inspect('summary', signal)).toEqual({ status: 'ok', text: 'fixture section → plugin' })
++  expect(await a.inspect('export', signal)).toEqual({ status: 'disabled' })
++  expect(await a.inspect('export', signal)).toEqual({ status: 'failure' })
+   expect(execute.mock.calls).toEqual([
+-    [sid('s1'), '/prompt-inspect', []], [sid('s1'), '/prompt-inspect', []],
++    [sid('s1'), '/prompt-inspect', []],
+     [sid('s1'), '/prompt-inspect export', []], [sid('s1'), '/prompt-inspect export', []],
+   ])
+   await fiber.dispose()
+diff --git a/packages/core/system-prompt/tests/trace.spec.ts b/packages/core/system-prompt/tests/trace.spec.ts
+index 8534638e67adf0556b35bca00249e75864915031..b5ec790dcf3b7d08d3ecb66a5bd79205d0970085 100644
+--- a/packages/core/system-prompt/tests/trace.spec.ts
++++ b/packages/core/system-prompt/tests/trace.spec.ts
+@@ -192,3 +192,34 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not ex
+   expect(events).not.toContain(dir)
+   expect(events).not.toContain('synthetic private body')
+ })
++
++it('builds a read-only rendered document, with conservative per-line attribution and retired text excluded', async () => {
++  const { promptDocument, promptDocumentResponse } = await import('../../../../scratch-plugin/prompt-inspector/document.ts')
++  const owner = { plugin: 'origin', fiber: 1 }
++  const section = { name: 'persona', text: '\n  first\nsecond ', order: 1 }
++  const changed = { ...section, text: '\n  first\nreplaced ' }
++  const trace: PromptTraceReport = {
++    sequence: 2, complete: false, truncated: false, variables: [],
++    registered: [{ section, owner }],
++    steps: [{ owner: { plugin: 'modifier', fiber: 2 }, phase: 'return', sections: [{ name: section.name, before: section, after: changed }], variables: [] }],
++    final: [
++      { section: changed, rendered: 'first\nreplaced' },
++      { section: { name: 'retired', text: 'private retirement notice', order: 2, retire: true }, rendered: 'private retirement notice' },
++      { section: { name: 'interpolated', text: '{{data}}', order: 3 }, rendered: 'substituted text' },
++      { section: { name: 'empty', text: ' ', order: 4 }, rendered: '' },
++    ],
++  }
++  const document = promptDocument(trace)
++  expect(document.sections).toEqual([
++    { name: 'persona', line: 1, runs: [{ source: 'origin', text: 'first\n' }, { source: 'modifier', text: 'replaced' }] },
++    { name: 'interpolated', line: 4, runs: [{ source: null, text: 'substituted text' }] },
++  ])
++  expect(document.incomplete).toBe(false)
++  const response = promptDocumentResponse(document)
++  expect(response.headers.get('Cache-Control')).toBe('no-store')
++  expect(await response.json()).toEqual(document)
++  const capped = promptDocument({ ...trace, final: [{ section: changed, rendered: 'a'.repeat(400_000) }] })
++  expect(capped.incomplete).toBe(true)
++  expect(capped.sections[0]?.runs[0]?.text).toHaveLength(262144)
++  expect(promptDocument({ ...trace, final: [], truncated: true })).toMatchObject({ incomplete: true, uncertain: true, sections: [] })
++})
+diff --git a/scratch-plugin/prompt-inspector/document.ts b/scratch-plugin/prompt-inspector/document.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..107cefd505aa3422913b6d04e4a6572f2f0defcc
+--- /dev/null
++++ b/scratch-plugin/prompt-inspector/document.ts
+@@ -0,0 +1,90 @@
++import type { PromptTraceReport } from '@deepseek-ai/dsh-system-prompt'
++import { createReport, splitLines } from './report.ts'
++
++export const PROMPT_DOCUMENT_PATH = '/api/prompt-inspector.document'
++
++/** Bound browser payload and number of rendered spans. Never imply a clipped capture is complete. */
++const MAX_TEXT = 262_144
++const MAX_LINES = 8_192
++const MAX_SECTIONS = 256
++
++export function promptDocument(trace: PromptTraceReport) {
++  let budget = 12_000_000
++  for (const { sections } of trace.steps) {
++    for (const { after, before } of sections) {
++      const left = before?.text.match(/\n/g)?.length ?? 0
++      const right = after?.text.match(/\n/g)?.length ?? 0
++      budget -= Math.min(1_000_000, (left + 2) * (right + 2))
++    }
++  }
++  const report = !trace.truncated && budget > 0 ? createReport(trace) : undefined
++  let remaining = MAX_TEXT
++  let linesLeft = MAX_LINES
++  let line = 1
++  let incomplete = trace.truncated
++  const sections: { name: string; line: number; runs: { text: string; source: string | null }[] }[] = []
++  trace.final.forEach(({ section, rendered }, i) => {
++    if (section.retire || rendered === null || rendered === '') return
++    if (sections.length >= MAX_SECTIONS || remaining <= 0 || linesLeft <= 0) { incomplete = true; return }
++    const template = section.text.trim()
++    const sameTemplate = template === rendered
++    const removedHead = section.text.length - section.text.trimStart().length
++    const head = section.text.slice(0, removedHead).match(/\n/g)?.length ?? 0
++    const origins = report?.final[i]?.templateLineOrigins
++    const display = splitLines(rendered)
++    // Interpolation can insert new lines and identical strings. Only assign
++    // exact unchanged outer lines; do not infer provenance within the change.
++    const sourceLines = sameTemplate || origins === undefined ? [] : splitLines(template)
++    let prefix = 0
++    let suffix = 0
++    if (sourceLines.length > 0) {
++      const unique = (lines: string[]) => {
++        const counts = new Map<string, number>()
++        for (const text of lines) counts.set(text, (counts.get(text) ?? 0) + 1)
++        return counts
++      }
++      const oldCounts = unique(sourceLines)
++      const newCounts = unique(display)
++      const matches = (a: string | undefined, b: string | undefined) =>
++        a !== undefined && a === b && oldCounts.get(a) === 1 && newCounts.get(a) === 1
++      while (matches(sourceLines[prefix], display[prefix])) prefix++
++      while (suffix < Math.min(sourceLines.length, display.length) - prefix
++        && matches(sourceLines.at(-suffix - 1), display.at(-suffix - 1))) suffix++
++    }
++    const runs: { text: string; source: string | null }[] = []
++    let count = 0
++    for (const part of display) {
++      if (remaining <= 0 || linesLeft <= 0) { incomplete = true; break }
++      const templateIndex = sameTemplate || count < prefix ? count
++        : count >= display.length - suffix ? sourceLines.length - display.length + count : undefined
++      const origin = templateIndex === undefined ? undefined : origins?.[head + templateIndex]
++      const source = origin?.owner?.plugin.slice(0, 256) ?? null
++      let text = part.slice(0, remaining)
++      if (text.length < part.length) {
++        incomplete = true
++        if (/[\uD800-\uDBFF]$/u.test(text)) text = text.slice(0, -1)
++        remaining = 0
++      } else remaining -= text.length
++      if (text === '') break
++      const last = runs.at(-1)
++      if (last?.source === source) last.text += text
++      else runs.push({ text, source })
++      count++; linesLeft--
++    }
++    if (count !== 0) {
++      sections.push({ name: section.name.slice(0, 256), line, runs })
++      line += count + 1
++    }
++  })
++  return { sequence: trace.sequence, incomplete, uncertain: report === undefined, sections }
++}
++
++export function promptDocumentResponse(document: ReturnType<typeof promptDocument> | undefined, status = 200): Response {
++  return new Response(document ? JSON.stringify(document) : null, {
++    status, headers: {
++      'Content-Type': 'application/json; charset=utf-8',
++      'Cache-Control': 'no-store',
++      'X-Content-Type-Options': 'nosniff',
++    },
++  })
++}
+diff --git a/scratch-plugin/prompt-inspector/index.ts b/scratch-plugin/prompt-inspector/index.ts
+index 635d72ca623c2d7ed9b2b004c4bb00e881a2219c..2db520384f93cb32d4550c381f9470da3738c7d4 100644
+--- a/scratch-plugin/prompt-inspector/index.ts
++++ b/scratch-plugin/prompt-inspector/index.ts
+@@ -3,6 +3,10 @@ import { stat, writeFile } from 'node:fs/promises'
+ import { isAbsolute, join } from 'node:path'
+ import type { Context } from '@deepseek-ai/cordis'
+ import type {} from '@deepseek-ai/dsh-commands'
++import type {} from '@deepseek-ai/dsh-agent'
++import type {} from '@deepseek-ai/dsh-client-connection'
++import type { SessionId } from '@deepseek-ai/dsh-session/types'
++import { PROMPT_DOCUMENT_PATH, promptDocument, promptDocumentResponse } from './document.ts'
+ import type { PromptTraceReport } from '@deepseek-ai/dsh-system-prompt'
+ import Schema from '@deepseek-ai/schemastery'
+ import { createReport, summarize } from './report.ts'
+@@ -33,6 +37,34 @@ export function apply(ctx: Context, config: Config): void {
+     if ((scopes.get(scope)?.sequence ?? 0) < report.sequence) scopes.set(scope, report)
+   }), 'prompt-inspector: observe')
+ 
++  // Match the built-in Session Markdown route: exact Connection routes are
++  // authenticated and explicitly owner-only in the pinned Connection carrier.
++  // Optional injection leaves non-Web profiles and the slash command usable.
++  ctx.inject(['connection', 'agents'], (web) => {
++    const documents = new WeakMap<PromptTraceReport, ReturnType<typeof promptDocument>>()
++    web.effect(() => web.connection.fetch.register({
++      path: PROMPT_DOCUMENT_PATH,
++      methods: ['GET'],
++      requestBody: 'buffered',
++      async fetch(request) {
++        const id = new URL(request.url).searchParams.get('sessionId')
++        if (id === null || !/^[a-zA-Z0-9_.:-]{1,256}$/u.test(id)) return promptDocumentResponse(undefined, 400)
++        const agent = web.agents.get(id as SessionId)
++        if (agent === undefined || (agent.session.header.delegationDepth ?? 0) !== 0) {
++          return promptDocumentResponse(undefined, 404)
++        }
++        const report = latest.get(agent.session)?.get(agent)
++        if (report === undefined) return promptDocumentResponse(undefined, 204)
++        let document = documents.get(report)
++        if (document === undefined) {
++          document = promptDocument(report)
++          documents.set(report, document)
++        }
++        return promptDocumentResponse(document)
++      },
++    }), 'prompt-inspector: owner web document')
++  })
++
+   const placements = [
+     { name: 'prompt-inspector:prepend', order: -Number.MAX_VALUE, text: config.prepend },
+     { name: 'prompt-inspector:append', order: Number.MAX_VALUE, text: config.append },
