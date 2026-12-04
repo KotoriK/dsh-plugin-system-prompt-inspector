@@ -2,7 +2,7 @@
 
 DeepSeek Harness 的系统提示词检查器。通过 **DSH 原生插件系统**安装，不用修改或重建 Web。
 
-- [下载预编译插件](artifacts/kotorik-dsh-plugin-system-prompt-inspector-0.1.0.tgz)
+- [下载预编译插件](artifacts/kotorik-dsh-plugin-system-prompt-inspector-0.1.1.tgz)
 - [安装、卸载与技术说明](docs/native-plugin.zh.md)
 - [插件源码](plugin/) · [可选的宿主观察补丁](artifacts/dsh-prompt-inspector-host-observer.patch)
 
@@ -20,11 +20,11 @@ DeepSeek Harness 的系统提示词检查器。通过 **DSH 原生插件系统**
 
 ### 启用宿主观察接口 · 来源高亮
 
-同一插件的连续正文使用同色高亮；点击右侧色条可跳到段落。
+正文和右侧导览共用一个区域，每个色块标题先显示插件来源、再显示段落名。宽屏直接点击右侧颜色跳转；顶部只保留提示词版本选择，打开面板后按需自动更新。
 
 ![启用宿主观察接口后，三段正文按贡献插件着色](docs/screenshots/native-attribution.webp)
 
-### 窄屏 · 用下拉菜单跳转
+### 窄屏 · 用下拉菜单跳转段落
 
 <img src="docs/screenshots/native-mobile.webp" width="342" alt="启用宿主观察接口后的窄屏阅读器，通过下拉菜单跳转到目标段落">
 

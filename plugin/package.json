@@ -1,6 +1,6 @@
 {
   "name": "@kotorik/dsh-plugin-system-prompt-inspector",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Read-only prompt inspection for DeepSeek Harness Web",
   "license": "MIT",
   "type": "module",

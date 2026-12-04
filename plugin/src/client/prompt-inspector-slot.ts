@@ -33,13 +33,23 @@ export function mountPromptInspector(ctx: Context): void {
         const offReset = ctx.on('connection/reset', refresh)
         return () => { offCommands(); offPreset(); offReset() }
       },
+      watchCaptures: (refresh) => {
+        const events = ctx.sessions.binding(sessionId)?.eventSource
+        return events?.subscribe(() => {
+          const { change } = events.getSnapshot()
+          if (change.kind === 'replace' || (change.kind === 'append' && change.entries.some(({ event, type }) =>
+            type === 'event' && (event.type === 'system/message' || event.type === 'step/end' || event.type === 'turn/end')))) refresh()
+        }) ?? (() => {})
+      },
       inspect: async (action, signal, captureId): Promise<InspectorResult> => {
         if (action === 'summary') {
           const query = new URLSearchParams({ sessionId })
+          if (captureId !== undefined) query.set('captureId', captureId)
           const response = await fetch(`api/prompt-inspector.document?${query}`, {
             signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
           })
           if (response.status === 204) return { status: 'empty' }
+          if (response.status === 410) return { status: 'stale' }
           if (response.status === 403) return { status: 'notAvailable' }
           if (response.ok && response.headers.get('content-type')?.startsWith('application/json')) {
             const data = await response.json() as PromptDocumentData
@@ -47,7 +57,7 @@ export function mountPromptInspector(ctx: Context): void {
             return { status: 'document', data }
           }
           // An older inspector host can still provide the prior metadata-only summary.
-          if (response.status !== 404) return { status: 'failure' }
+          if (response.status !== 404 || captureId !== undefined) return { status: 'failure' }
           signal.throwIfAborted()
         }
         const result = await ctx.remote.commands.execute(sessionId, action === 'export'
@@ -58,7 +68,7 @@ export function mountPromptInspector(ctx: Context): void {
         const reply = result.value.result
         if (reply.kind === 'success' && typeof reply.text === 'string') return { status: 'ok', text: reply.text }
         if (reply.text === 'No captured assembly yet. Run a turn in this session first.') return { status: 'empty' }
-        if (reply.text === 'The displayed prompt capture changed. Refresh the prompt before exporting.') return { status: 'stale' }
+        if (reply.text === 'The selected prompt capture is no longer retained.' || reply.text === 'The displayed prompt capture changed. Refresh the prompt before exporting.') return { status: 'stale' }
         if (reply.text === 'Local export is disabled. Configure exportDirectory in the plugin overlay.') return { status: 'disabled' }
         return { status: 'failure' }
       },

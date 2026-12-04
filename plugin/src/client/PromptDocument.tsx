@@ -5,6 +5,7 @@ import css from './PromptInspector.module.css'
 export interface PromptDocumentData {
   sequence: number
   captureId: string
+  versions?: readonly { id: string; sequence: number }[]
   mode?: 'committed' | 'assembly'
   incomplete: boolean
   uncertain: boolean
@@ -38,12 +39,11 @@ export function PromptDocument({ data, t }: { data: PromptDocumentData; t: (key:
     if (bounds.top < viewport.top) track.scrollTop += bounds.top - viewport.top - 3
     else if (bounds.bottom > viewport.bottom) track.scrollTop += bounds.bottom - viewport.bottom + 3
   }, [selected])
-  const sources = new Set(data.sections.flatMap(section => section.runs.map(run => run.source)))
-  const jump = (index: number) => {
+  const jump = (index: number, focusSection = true) => {
     select(index)
     const el = sections.current.get(index)
     el?.scrollIntoView({ block: 'start', behavior: 'instant' })
-    el?.focus({ preventScroll: true })
+    if (focusSection) el?.focus({ preventScroll: true })
   }
   return <div className={css.reader} data-prompt-document="">
     {data.mode === 'committed' && <p role="status">{t('committed')}</p>}
@@ -55,9 +55,6 @@ export function PromptDocument({ data, t }: { data: PromptDocumentData; t: (key:
           {data.sections.map((section, i) => <option value={i} key={i}>{section.line} · {section.name}</option>)}
         </select>
       </label>
-      <ul className={css.legend} aria-label={t('sources')}>
-        {[...sources].map((source, i) => <li key={i}><i aria-hidden="true" className={css.swatch} style={tint(source)} />{source ?? t('unknown')}</li>)}
-      </ul>
       <div className={css.editor}>
         <div className={css.scroll} onScroll={event => {
           const top = event.currentTarget.getBoundingClientRect().top
@@ -70,18 +67,37 @@ export function PromptDocument({ data, t }: { data: PromptDocumentData; t: (key:
               if (el === null) sections.current.delete(i)
               else sections.current.set(i, el)
             }}>
-            <h3 id={`${id}-section-${i}`}><span>{section.line}</span>{section.name}</h3>
-            {section.runs.map((run, r) => <div className={css.run} style={tint(run.source)} key={r}>
-              <div className={css.source}>{run.source ?? t('unknown')}</div>
-              <pre>{run.text}</pre>
-            </div>)}
+            {section.runs.map((run, r) => {
+              const Heading = r === 0 ? 'h3' : 'div'
+              const source = run.source ?? t('unknown')
+              return <div className={css.run} style={tint(run.source)} key={r}>
+                <Heading className={css.runTitle} id={r === 0 ? `${id}-section-${i}` : undefined}>
+                  {r === 0 && <span className={css.lineNumber}>{section.line}</span>}
+                  <span className={css.source} title={source}>{source}</span>
+                  <span className={css.sectionName} title={section.name}>{section.name}</span>
+                </Heading>
+                <pre>{run.text}</pre>
+              </div>
+            })}
           </section>)}
         </div>
         <nav className={css.rail} ref={rail} aria-label={t('overview')}>
           {data.sections.map((section, i) => <button key={i} type="button"
-            title={section.name} aria-label={`${section.line} · ${section.name}`}
+            title={`${section.name} · ${[...new Set(section.runs.map(run => run.source ?? t('unknown')))].join(', ')}`}
+            aria-label={`${section.line} · ${section.name}`}
             aria-current={i === selected ? 'location' : undefined}
+            tabIndex={i === selected ? 0 : -1}
             onClick={() => jump(i)}
+            onKeyDown={event => {
+              const last = data.sections.length - 1
+              const next = event.key === 'ArrowDown' ? Math.min(i + 1, last)
+                : event.key === 'ArrowUp' ? Math.max(i - 1, 0)
+                : event.key === 'Home' ? 0 : event.key === 'End' ? last : undefined
+              if (next === undefined) return
+              event.preventDefault()
+              jump(next, false)
+              rail.current?.querySelectorAll('button')[next]?.focus({ preventScroll: true })
+            }}
             style={{ flexGrow: Math.max(1, Math.min(80, (data.sections[i + 1]?.line ?? section.line + 5) - section.line)) }}>
             {section.runs.map((run, r) => <i key={r} aria-hidden="true" style={{
               ...tint(run.source), flexGrow: Math.max(1, (run.text.match(/\n/g)?.length ?? 0) + 1),

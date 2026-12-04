@@ -9,18 +9,23 @@ import css from './PromptInspector.module.css'
 export const NS = 'promptInspector'
 export const en = {
   title: 'System prompt inspector',
-  description: 'See who contributed to the latest assembly for this conversation. This is not the request sent to the model.',
+  description: 'Inspect system prompt versions for this conversation. This is not the request sent to the model.',
   close: 'Close',
-  refresh: 'Refresh prompt',
+  retry: 'Retry',
+  version: 'Prompt version',
+  latest: 'Latest',
+  versionNote: 'The inspector keeps up to six distinct versions in memory. Export saves a separate file.',
+  updateFailure: 'Could not update the latest version. The version already shown is unchanged.',
+  expired: 'This version no longer has a retained export.',
   export: 'Export diff',
   confirm: 'Save on DSH host',
   cancel: 'Cancel',
   exportNote: 'The JSON contains the full prompt and diffs. It is saved to the private directory configured on the DSH host, not downloaded by this browser.',
   latestExport: 'This older host exports the latest capture, which can differ from the summary shown.',
-  stale: 'The prompt changed. Refresh the prompt before exporting.',
+  stale: 'This version is no longer retained on the host.',
   loading: 'Loading…',
   failure: 'The inspector could not complete the request. Try again.',
-  empty: 'No assembly captured yet. Run a turn in this conversation, then refresh.',
+  empty: 'No assembly captured yet. Run a turn in this conversation.',
   disabled: 'Export is disabled. Configure exportDirectory on the DSH host.',
   notAvailable: 'The inspector is no longer available in this conversation.',
   committed: 'Showing DSH’s latest committed prompt. This host does not supply plugin or hook attribution.',
@@ -35,18 +40,23 @@ export const en = {
 } as const
 export const zh: Record<keyof typeof en, string> = {
   title: '系统提示词检查',
-  description: '查看当前会话最近一次组装的段落来源。这不代表模型实际收到的请求内容。',
+  description: '查看当前会话的系统提示词版本。这不代表模型实际收到的请求内容。',
   close: '关闭',
-  refresh: '刷新提示词',
+  retry: '重试',
+  version: '提示词版本',
+  latest: '最新',
+  versionNote: '检查器在内存保留最多六个不同版本，导出时才另存文件。',
+  updateFailure: '暂时无法读取最新版本，当前显示的内容没有更改。',
+  expired: '该版本已不在主机保留范围内，无法导出。',
   export: '导出差异',
   confirm: '保存到 DSH 主机',
   cancel: '取消',
   exportNote: 'JSON 包含完整提示词和差异，会保存到 DSH 主机配置的私有目录，不会下载到浏览器。',
   latestExport: '旧版宿主会导出最新捕获，可能与当前摘要不一致。',
-  stale: '提示词捕获已更新，请先刷新正文再导出。',
+  stale: '该版本已不在主机保留范围内。',
   loading: '正在读取…',
   failure: '检查器未能完成操作，请重试。',
-  empty: '还没有组装记录。请先在当前会话运行一轮，再刷新。',
+  empty: '还没有组装记录。请先在当前会话运行一轮。',
   disabled: '导出未开启。请在 DSH 主机配置 exportDirectory。',
   notAvailable: '当前会话已无法使用检查器。',
   committed: '当前显示 DSH 已提交的提示词。此宿主不提供插件或钩子归因。',
@@ -73,6 +83,7 @@ export type InspectorResult =
 export interface PromptInspectorFace {
   readonly available: () => Promise<boolean>
   readonly watchAvailability: (refresh: () => void) => () => void
+  readonly watchCaptures: (refresh: () => void) => () => void
   readonly inspect: (action: InspectorAction, signal: AbortSignal, captureId?: string) => Promise<InspectorResult>
 }
 
@@ -87,26 +98,34 @@ export function PromptInspector(props: Props) {
   return <InspectorForSession key={props.sessionId} {...props} />
 }
 
-function InspectorForSession({ available, watchAvailability, inspect, t }: Props) {
+function InspectorForSession({ available, watchAvailability, watchCaptures, inspect, t }: Props) {
   const [visible, setVisible] = useState(false)
   const [open, setOpen] = useState(false)
-  const [confirm, setConfirm] = useState(false)
-  const [summary, setSummary] = useState<InspectorResult>()
+  const [latest, setLatest] = useState<InspectorResult>()
+  const [old, setOld] = useState<InspectorResult>()
+  const [choice, setChoice] = useState('latest')
+  const [retry, retryRead] = useState(0)
+  const [readError, setReadError] = useState(false)
   const [notice, setNotice] = useState<InspectorResult>()
-  const [pending, setPending] = useState<InspectorAction>()
-  const active = useRef<AbortController | null>(null)
+  const [confirm, setConfirm] = useState<{ id?: string }>()
+  const [exporting, setExporting] = useState(false)
+  const activeExport = useRef<AbortController | null>(null)
   const cancelButton = useRef<HTMLButtonElement>(null)
   const exportButton = useRef<HTMLButtonElement>(null)
   const noticeId = useId()
+  const versionId = useId()
 
   function clear() {
-    active.current?.abort()
-    active.current = null
+    activeExport.current?.abort()
+    activeExport.current = null
     setOpen(false)
-    setConfirm(false)
-    setSummary(undefined)
+    setConfirm(undefined)
+    setLatest(undefined)
+    setOld(undefined)
+    setChoice('latest')
     setNotice(undefined)
-    setPending(undefined)
+    setExporting(false)
+    setReadError(false)
   }
 
   useEffect(() => {
@@ -126,62 +145,118 @@ function InspectorForSession({ available, watchAvailability, inspect, t }: Props
       setVisible(false)
       refresh()
     })
-    return () => { live = false; active.current?.abort(); active.current = null; unwatch() }
+    return () => { live = false; activeExport.current?.abort(); activeExport.current = null; unwatch() }
   }, [available, watchAvailability])
+
+  useEffect(() => {
+    if (!open) return
+    let live = true
+    let read: AbortController | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let next = false
+    const update = () => {
+      if (read !== undefined) { next = true; return }
+      const token = new AbortController()
+      read = token
+      void inspect('summary', token.signal).catch((): InspectorResult => ({ status: 'failure' })).then(result => {
+        read = undefined
+        if (!live) return
+        if (result.status === 'failure') {
+          setReadError(true)
+          setLatest(previous => previous ?? result)
+        } else {
+          setReadError(false)
+          setLatest(result)
+        }
+        if (next) { next = false; schedule() }
+      })
+    }
+    const schedule = () => {
+      clearTimeout(timer)
+      timer = setTimeout(update, 90)
+    }
+    const off = watchCaptures(schedule)
+    update()
+    return () => { live = false; clearTimeout(timer); read?.abort(); off() }
+  }, [open, retry, inspect, watchCaptures])
+
+  useEffect(() => {
+    if (!open || choice === 'latest') return
+    const token = new AbortController()
+    void inspect('summary', token.signal, choice).catch((): InspectorResult => ({ status: 'failure' })).then(result => {
+      if (!token.signal.aborted) setOld(result)
+    })
+    return () => token.abort()
+  }, [open, choice, retry, inspect])
 
   useEffect(() => { if (confirm) cancelButton.current?.focus() }, [confirm])
 
-  function run(action: InspectorAction): void {
-    if (active.current !== null) return
+  function save(captureId?: string): void {
+    if (activeExport.current !== null) return
     const token = new AbortController()
-    active.current = token
-    setConfirm(false)
-    setPending(action)
+    activeExport.current = token
+    setConfirm(undefined)
+    setExporting(true)
     setNotice(undefined)
-    const captureId = action === 'export' && summary?.status === 'document' ? summary.data.captureId : undefined
-    void Promise.resolve().then(() => active.current === token ? inspect(action, token.signal, captureId) : undefined)
-      .catch((): InspectorResult => ({ status: 'failure' })).then(result => {
-      if (result === undefined || active.current !== token) return
-      active.current = null
-      setPending(undefined)
-      if (action === 'summary') setSummary(result)
-      else setNotice(result)
+    void inspect('export', token.signal, captureId).catch((): InspectorResult => ({ status: 'failure' })).then(result => {
+      if (activeExport.current !== token) return
+      activeExport.current = null
+      setExporting(false)
+      setNotice(result)
     })
   }
 
   if (!visible) return null
+  const summary = choice === 'latest' ? latest : old
+  const versions = latest?.status === 'document' ? latest.data.versions ?? [] : []
+  const expired = choice !== 'latest' && versions.length > 0 && !versions.some(v => v.id === choice)
   return <>
     <Tooltip label={t('title')} side="bottom" delayMs={500}>
       <Button size="sm" type="button" aria-label={t('title')} aria-haspopup="dialog" aria-expanded={open}
-        onClick={() => { setOpen(true); run('summary') }}>
+        onClick={() => setOpen(true)}>
         <IconInspectOutlineRegular size={16} aria-hidden="true" />
       </Button>
     </Tooltip>
     <Modal open={open} onClose={clear} title={t('title')} description={t('description')} closeLabel={t('close')}
       className={css.dialog ?? ""} contentClassName={css.content ?? ""}>
-      <div className={css.body} aria-busy={pending !== undefined}>
-        {pending === 'summary' && <p role="status">{t('loading')}</p>}
-        {pending !== 'summary' && summary && (summary.status === 'document'
+      <div className={css.body} aria-busy={open && (summary === undefined || exporting)}>
+        {versions.length > 0 && <div className={css.versionBar}>
+          <label htmlFor={versionId}>{t('version')}</label>
+          <select id={versionId} value={choice} disabled={confirm !== undefined || exporting} onChange={event => {
+            setChoice(event.currentTarget.value); setOld(undefined); setNotice(undefined)
+          }}>
+            <option value="latest">{t('latest')} · #{versions[0]?.sequence}</option>
+            {versions.slice(1).map(v => <option key={v.id} value={v.id}>#{v.sequence}</option>)}
+            {choice !== 'latest' && !versions.slice(1).some(v => v.id === choice)
+              && <option value={choice}>{old?.status === 'document' ? `#${old.data.sequence}` : t('version')}</option>}
+          </select>
+          <span className={css.hint}>{t('versionNote')}</span>
+        </div>}
+        {open && summary === undefined && <p role="status">{t('loading')}</p>}
+        {summary && (summary.status === 'document'
           ? <PromptDocument key={summary.data.captureId} data={summary.data} t={t} />
           : summary.status === 'ok' ? <pre className={css.summary}>{summary.text}</pre>
           : <p role="status">{t(summary.status)}</p>)}
+        {expired && summary?.status === 'document' && <p role="status">{t('expired')}</p>}
+        {readError && latest?.status !== 'failure' && <p role="status">{t('updateFailure')}</p>}
         <p className={css.hint}>{t('localOnly')}</p>
         <div className={css.actions}>
-          <Button type="button" size="sm" disabled={pending !== undefined || confirm} onClick={() => run('summary')}>{t('refresh')}</Button>
-          {!confirm && <Button ref={exportButton} type="button" size="sm" disabled={pending !== undefined || notice?.status === 'stale' || summary?.status !== 'ok' && summary?.status !== 'document'}
-            onClick={() => { setNotice(undefined); setConfirm(true) }}>{t('export')}</Button>}
+          {(readError || summary?.status === 'failure') && <Button type="button" size="sm"
+            onClick={() => retryRead(value => value + 1)}>{t('retry')}</Button>}
+          {!confirm && <Button ref={exportButton} type="button" size="sm" disabled={exporting || expired || summary?.status !== 'ok' && summary?.status !== 'document'}
+            onClick={() => { setNotice(undefined); setConfirm(summary?.status === 'document' ? { id: summary.data.captureId } : {}) }}>{t('export')}</Button>}
         </div>
         {confirm && <div className={css.confirm} role="group" aria-describedby={noticeId}>
-          <p id={noticeId}>{t('exportNote')} {summary?.status === 'ok' && t('latestExport')}</p>
+          <p id={noticeId}>{t('exportNote')} {!confirm.id && t('latestExport')}</p>
           <div className={css.actions}>
             <Button ref={cancelButton} size="sm" type="button" onClick={() => {
-              setConfirm(false)
+              setConfirm(undefined)
               requestAnimationFrame(() => exportButton.current?.focus())
             }}>{t('cancel')}</Button>
-            <Button size="sm" type="button" onClick={() => run('export')}>{t('confirm')}</Button>
+            <Button size="sm" type="button" onClick={() => save(confirm.id)}>{t('confirm')}</Button>
           </div>
         </div>}
-        {pending === 'export' && <p role="status">{t('loading')}</p>}
+        {exporting && <p role="status">{t('loading')}</p>}
         {notice && notice.status !== 'document' && <p role="status">{notice.status === 'ok' ? notice.text : t(notice.status)}</p>}
       </div>
     </Modal>

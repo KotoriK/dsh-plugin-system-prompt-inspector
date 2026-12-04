@@ -79,7 +79,7 @@ export function promptDocument(trace: PromptTraceReport) {
   return { mode: trace.mode ?? 'assembly', sequence: trace.sequence, incomplete, uncertain: report === undefined, sections }
 }
 
-export function promptDocumentResponse(document: ReturnType<typeof promptDocument> | undefined, status = 200): Response {
+export function promptDocumentResponse(document: (ReturnType<typeof promptDocument> & { captureId?: string; versions?: readonly { id: string; sequence: number }[] }) | undefined, status = 200): Response {
   return new Response(document ? JSON.stringify(document) : null, {
     status, headers: {
       'Content-Type': 'application/json; charset=utf-8',
