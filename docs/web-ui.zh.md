@@ -2,7 +2,7 @@
 
 - 日期：2026-12-04
 - 上游基线：DeepSeek Harness `0.2.3-alpha.3`，`841f76d3c51966375ebed9b25512ebce4ac02079`
-- 交付：原检查器与 Web 前端的完整源码补丁、供首版使用者升级的增量补丁、安装说明。未部署，也没有修改远端仓库。
+- 交付：原检查器与 Web 前端的完整源码补丁、供首版使用者升级的增量补丁、安装说明。补丁与文档已发布到本仓库，未部署或修改上游 DeepSeek Harness。
 
 ## 功能与操作
 
@@ -35,7 +35,9 @@
 - 生成上游 RPC 类型后，`ui-commands` 的 TypeScript 项目编译、实际 tsdown 浏览器包构建通过。
 - 380 项针对性 Vitest 通过，涵盖上一版宿主与命令回归、真实 Cordis SlotRegistry 挂载与卸载、Session 命令绑定、错误映射、私有导出和失败路径不泄露。
 - Chromium 143 使用实际面板、弹窗、按钮、样式，分别在 390px 和 1440px 验证。覆盖入口发现、无记录、刷新、导出确认与取消、Escape 焦点回归、长摘要折行、将 HTML 当文本显示，以及切换会话时不显示旧结果。此用例使用模拟宿主接口；宿主、SlotRegistry 分开验证。没有把组件级测试当作真机或生产 profile 验收。
-- 全量构建未完成：工作区并行客户端打包被系统终止（SIGKILL），补构建 preview worker 后，独立运行 Web 入口构建仍缺 Host 构建产物（Cordis 包入口）。未在完整 Web profile 登录并运行；没有运行真实 provider 请求、打包桌面版、验证 Safari 或对接 Persona Agent。
+- 追加本地验收（2026-12-04）：对发布提交 `5936747` 的完整补丁，逐阶段串行构建 Host、Desktop bundle、Client 与 Web 产物，限制 Rolldown 的 Rayon 线程数为 2；没有修改补丁。环境缺 Node 开发头文件，原生 flock addon 用已安装的 Node-API 头文件按上游编译参数单独构建。常规开发环境可从上游的 `pnpm run build:artifacts --serial` 开始；本次通过的是逐阶段构建，并非原样执行该命令。
+- 启动真实 `dsh web --patch <overlay> --no-open --port 0`，使用临时 DSH home、临时工作区和本地模拟 SSE provider。Chromium 143 完成实际 token 登录；创建会话并运行一轮，模拟 provider 收到测试用首段。打开会话标题栏的检查器，确认摘要显示段落归因而不显示测试用提示词正文；取消导出不产生文件，确认后仅宿主写入一份 Unix `0600` JSON，浏览器不下载也不显示宿主目录。
+- 上游在空白会话隐藏标题栏工具区，因此新会话的空状态仍以组件用例验证。没有使用真实模型服务、运行打包后的桌面版、验证 Safari 或对接 Persona Agent。
 
 复验命令（在 DSH 源码根目录）：
 
