@@ -1,35 +1,68 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
+import { editorOptions, loadMonaco, type editor } from './monaco-loader.ts'
+import { hue, originMarkdown } from './source-label.ts'
+import { project, type PromptDocumentData } from './prompt-text.ts'
 import css from './PromptInspector.module.css'
+export type { PromptDocumentData } from './prompt-text.ts'
 
-export interface PromptDocumentData {
-  sequence: number
-  captureId: string
-  versions?: readonly { id: string; sequence: number }[]
-  mode?: 'committed' | 'assembly'
-  incomplete: boolean
-  uncertain: boolean
-  sections: { name: string; line: number; runs: { source: string | null; text: string }[] }[]
-}
+export type DocumentKey = 'committed' | 'unknown' | 'jump' | 'overview' | 'incomplete' | 'uncertain' | 'noText' | 'editorLoading' | 'editorFailed' | 'retry' | 'promptText'
 
-export type DocumentKey = 'committed' | 'sources' | 'unknown' | 'jump' | 'overview' | 'incomplete' | 'uncertain' | 'noText'
-
-const hue = (value: string): number => {
-  let hash = 2166136261
-  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619)
-  return (hash >>> 0) % 360
-}
-
-function tint(source: string | null): CSSProperties | undefined {
-  // Labels remain primary; colors supplement them. Neutral hatching is not a source.
-  return source === null ? undefined : { '--prompt-source': `hsl(${hue(source)} 65% 55%)` } as CSSProperties
-}
+const tint = (source: string | null): CSSProperties | undefined => source === null ? undefined
+  : { '--prompt-source': `hsl(${hue(source)} 65% 55%)` } as CSSProperties
 
 export function PromptDocument({ data, t }: { data: PromptDocumentData; t: (key: DocumentKey) => string }) {
   const id = useId()
-  const sections = useRef(new Map<number, HTMLElement>())
+  const container = useRef<HTMLDivElement>(null)
+  const instance = useRef<editor.IStandaloneCodeEditor | null>(null)
   const rail = useRef<HTMLElement>(null)
   const [selected, select] = useState(0)
+  const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [retry, setRetry] = useState(0)
+
+  useEffect(() => {
+    if (data.sections.length === 0) return
+    let active = true
+    let model: editor.ITextModel | undefined
+    let standalone: editor.IStandaloneCodeEditor | undefined
+    let scroll: { dispose(): void } | undefined
+    setStatus('loading')
+    void loadMonaco().then(monaco => {
+      if (!active || !container.current) return
+      const snapshot = project(data)
+      model = monaco.editor.createModel(snapshot.text, 'plaintext')
+      standalone = instance.current = monaco.editor.create(container.current, {
+        ...editorOptions(), model, ariaLabel: t('promptText'),
+      })
+      standalone.createDecorationsCollection(snapshot.runs.map(run => ({
+        range: new monaco.Range(run.start, 1, run.end, 1),
+        options: {
+          isWholeLine: true, className: run.source === null ? css.noSource ?? null : `dsh-prompt-tint-${Math.floor(hue(run.source) / 30)}`,
+          hoverMessage: { value: originMarkdown(run.source ?? t('unknown')), isTrusted: false },
+        },
+      })))
+      standalone.changeViewZones(accessor => {
+        for (const run of snapshot.runs) {
+          const heading = document.createElement('div')
+          heading.className = css.runTitle ?? ''
+          heading.style.setProperty('--prompt-source', run.source ? `hsl(${hue(run.source)} 65% 55%)` : '#888')
+          const source = document.createElement('strong')
+          const section = document.createElement('small')
+          source.textContent = source.title = run.source ?? t('unknown')
+          section.textContent = section.title = run.section
+          heading.append(source, section)
+          accessor.addZone({ afterLineNumber: run.start - 1, heightInPx: 24, domNode: heading, suppressMouseDown: true })
+        }
+      })
+      scroll = standalone.onDidScrollChange(() => {
+        const first = standalone?.getVisibleRanges()[0]?.startLineNumber ?? 1
+        select(Math.max(0, data.sections.findLastIndex(section => section.line <= first)))
+      })
+      setStatus('ready')
+    }).catch(() => { if (active) setStatus('failed') })
+    return () => { active = false; scroll?.dispose(); standalone?.dispose(); model?.dispose(); instance.current = null }
+  }, [data.captureId, retry])
+
   useEffect(() => {
     const track = rail.current
     const marker = track?.querySelector('[aria-current="location"]')
@@ -39,50 +72,32 @@ export function PromptDocument({ data, t }: { data: PromptDocumentData; t: (key:
     if (bounds.top < viewport.top) track.scrollTop += bounds.top - viewport.top - 3
     else if (bounds.bottom > viewport.bottom) track.scrollTop += bounds.bottom - viewport.bottom + 3
   }, [selected])
-  const jump = (index: number, focusSection = true) => {
+
+  const jump = (index: number, focusEditor = true) => {
     select(index)
-    const el = sections.current.get(index)
-    el?.scrollIntoView({ block: 'start', behavior: 'instant' })
-    if (focusSection) el?.focus({ preventScroll: true })
+    const editor = instance.current
+    const line = data.sections[index]?.line
+    if (!editor || line === undefined) return
+    editor.setPosition({ lineNumber: line, column: 1 })
+    editor.revealLineInCenter(line)
+    if (focusEditor) editor.focus()
   }
   return <div className={css.reader} data-prompt-document="">
     {data.mode === 'committed' && <p role="status">{t('committed')}</p>}
     {data.incomplete && <p role="status">{t('incomplete')}</p>}
     {data.uncertain && <p role="status">{t('uncertain')}</p>}
     {data.sections.length === 0 ? <p>{t('noText')}</p> : <>
+      {status === 'loading' && <p role="status">{t('editorLoading')}</p>}
+      {status === 'failed' && <p role="status">{t('editorFailed')} <button type="button" onClick={() => setRetry(n => n + 1)}>{t('retry')}</button></p>}
       <label className={css.jump} htmlFor={id}>{t('jump')}
-        <select id={id} value={selected} onChange={event => jump(Number(event.currentTarget.value))}>
+        <select id={id} value={selected} disabled={status !== 'ready'} onChange={event => jump(Number(event.currentTarget.value))}>
           {data.sections.map((section, i) => <option value={i} key={i}>{section.line} · {section.name}</option>)}
         </select>
       </label>
       <div className={css.editor}>
-        <div className={css.scroll} onScroll={event => {
-          const top = event.currentTarget.getBoundingClientRect().top
-          for (const [index, section] of sections.current) {
-            if (section.getBoundingClientRect().bottom > top + 10) { select(index); break }
-          }
-        }}>
-          {data.sections.map((section, i) => <section className={css.section} key={i} tabIndex={-1}
-            aria-labelledby={`${id}-section-${i}`} ref={el => {
-              if (el === null) sections.current.delete(i)
-              else sections.current.set(i, el)
-            }}>
-            {section.runs.map((run, r) => {
-              const Heading = r === 0 ? 'h3' : 'div'
-              const source = run.source ?? t('unknown')
-              return <div className={css.run} style={tint(run.source)} key={r}>
-                <Heading className={css.runTitle} id={r === 0 ? `${id}-section-${i}` : undefined}>
-                  {r === 0 && <span className={css.lineNumber}>{section.line}</span>}
-                  <span className={css.source} title={source}>{source}</span>
-                  <span className={css.sectionName} title={section.name}>{section.name}</span>
-                </Heading>
-                <pre>{run.text}</pre>
-              </div>
-            })}
-          </section>)}
-        </div>
+        <div className={css.monaco} ref={container} />
         <nav className={css.rail} ref={rail} aria-label={t('overview')}>
-          {data.sections.map((section, i) => <button key={i} type="button"
+          {data.sections.map((section, i) => <button key={i} type="button" disabled={status !== 'ready'}
             title={`${section.name} · ${[...new Set(section.runs.map(run => run.source ?? t('unknown')))].join(', ')}`}
             aria-label={`${section.line} · ${section.name}`}
             aria-current={i === selected ? 'location' : undefined}

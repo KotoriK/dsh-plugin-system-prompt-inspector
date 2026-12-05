@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { stat, writeFile } from 'node:fs/promises'
+import { readFile, stat, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-commands'
@@ -9,10 +9,11 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { PROMPT_DOCUMENT_PATH, promptDocument, promptDocumentResponse } from './document.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { committedPrompt } from './committed.ts'
-import type { ObserveAssembly, PromptTraceReport } from './trace-types.ts'
+import type { ObserveAssembly } from './trace-types.ts'
 import Schema from '@deepseek-ai/schemastery'
 import { createReport, summarize } from './report.ts'
 import { remember, type Capture } from './versions.ts'
+import { EDITOR_PATH } from './editor-path.ts'
 
 export const name = 'prompt-inspector'
 export const inject = ['commands', 'systemPrompt']
@@ -60,6 +61,24 @@ export function apply(ctx: Context, config: Config): void {
   // authenticated and explicitly owner-only in the pinned Connection carrier.
   // Optional injection leaves non-Web profiles and the slash command usable.
   ctx.inject(['connection', 'agents'], (web) => {
+    for (const [file, type] of Object.entries({
+      'editor.js': 'text/javascript; charset=utf-8',
+      'worker.js': 'text/javascript; charset=utf-8',
+      'editor.css': 'text/css; charset=utf-8',
+      'codicon.ttf': 'font/ttf',
+    })) {
+      const url = new URL('./monaco/' + file, import.meta.url)
+      web.effect(() => web.connection.fetch.register({
+        path: EDITOR_PATH + file,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        async fetch() {
+          const bytes = await readFile(url).catch(() => undefined)
+          const headers = { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-cache' }
+          return new Response(bytes ? new Uint8Array(bytes) : null, { status: bytes ? 200 : 404, headers })
+        },
+      }), 'prompt-inspector editor asset: ' + file)
+    }
     web.effect(() => web.connection.fetch.register({
       path: PROMPT_DOCUMENT_PATH,
       methods: ['GET'],

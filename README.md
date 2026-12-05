@@ -2,7 +2,7 @@
 
 DeepSeek Harness 的系统提示词检查器。通过 **DSH 原生插件系统**安装，不用修改或重建 Web。
 
-- [下载预编译插件](artifacts/kotorik-dsh-plugin-system-prompt-inspector-0.1.1.tgz)
+- [下载预编译插件](artifacts/kotorik-dsh-plugin-system-prompt-inspector-0.2.0.tgz)
 - [安装、卸载与技术说明](docs/native-plugin.zh.md)
 - [插件源码](plugin/) · [可选的宿主观察补丁](artifacts/dsh-prompt-inspector-host-observer.patch)
 
@@ -10,9 +10,17 @@ DeepSeek Harness 的系统提示词检查器。通过 **DSH 原生插件系统**
 
 ## 界面截图
 
-下图由实际运行的 DSH Web 安装本仓库插件包后截取，使用模拟会话。
+单版阅读和版本对比均使用只读 Monaco。提示词数据仍只从当前 DSH 宿主读取，不使用 CDN。下图来自安装插件后的 DSH Web 模拟会话。
 
-### 原版 DSH · 查看已提交的提示词
+### 比较两个提示词版本
+
+宽屏并排，窄屏自动改为单列。默认折叠未改的上下文，缩进变动同样会显示。
+
+![Monaco 并排对比缩进变动](docs/screenshots/native-monaco-diff.png)
+
+### 0.1.1 界面存档
+
+#### 原版 DSH · 查看已提交的提示词
 
 没有归因证据的文字会显示为未知来源。
 

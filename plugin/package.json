@@ -1,6 +1,6 @@
 {
   "name": "@kotorik/dsh-plugin-system-prompt-inspector",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Read-only prompt inspection for DeepSeek Harness Web",
   "license": "MIT",
   "type": "module",
@@ -34,5 +34,12 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "monaco-editor": "0.57.0"
+  },
+  "scripts": {
+    "build:monaco": "node scripts/build-monaco.mjs"
   }
 }

@@ -1,3 +1,4 @@
 c327cbb4ada084ec57fd21588994c4f39dffe4ae82c6125c6baf14f446ce4a39  kotorik-dsh-plugin-system-prompt-inspector-0.1.0.tgz
 831892d321ecdfae624d8945d381d634457f44e49a54ddcaafea06920f059448  dsh-prompt-inspector-host-observer.patch
 da9da0a3007391edbe2c57ab6b2700b9dad934790f2308157a965956ce471e1f  kotorik-dsh-plugin-system-prompt-inspector-0.1.1.tgz
+348dace62471d15fd8bd540c120b36ee9fc16c4f442d018582142cba5d7163fb  kotorik-dsh-plugin-system-prompt-inspector-0.2.0.tgz

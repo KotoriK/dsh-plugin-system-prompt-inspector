@@ -4,6 +4,7 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { PromptDocument, type PromptDocumentData } from './PromptDocument.tsx'
+import { PromptComparison } from './PromptComparison.tsx'
 import css from './PromptInspector.module.css'
 
 export const NS = 'promptInspector'
@@ -36,6 +37,19 @@ export const en = {
   incomplete: 'This capture is incomplete. Some prompt text may be missing.',
   uncertain: 'This capture does not have reliable line attribution.',
   noText: 'No active prompt text in this capture.',
+  editorLoading: 'Loading prompt editor…',
+  editorFailed: 'The editor could not load.',
+  promptText: 'System prompt text (read only)',
+  compare: 'Compare versions',
+  single: 'Back to single version',
+  older: 'Left / original',
+  newer: 'Right / modified',
+  olderText: 'Original prompt (read only)',
+  newerText: 'Modified prompt (read only)',
+  incompleteDiff: 'At least one capture is incomplete. Only the visible text is compared.',
+  eolOnly: 'Only line endings differ. Monaco displays the normalized text.',
+  sameText: 'The captured text is identical.',
+  attributionChanged: 'The captured text is identical, but its recorded section or source metadata differs.',
   localOnly: 'To change the text at the beginning or end, edit prepend and append in the host plugin configuration.',
 } as const
 export const zh: Record<keyof typeof en, string> = {
@@ -67,6 +81,19 @@ export const zh: Record<keyof typeof en, string> = {
   incomplete: '这次捕获不完整，部分提示词可能缺失。',
   uncertain: '这次捕获无法可靠标注逐行来源。',
   noText: '这次捕获没有生效的提示词正文。',
+  editorLoading: '正在加载提示词编辑器…',
+  editorFailed: '编辑器加载失败。',
+  promptText: '系统提示词正文（只读）',
+  compare: '对比版本',
+  single: '返回单版',
+  older: '左侧／原版',
+  newer: '右侧／修改版',
+  olderText: '原版提示词（只读）',
+  newerText: '修改版提示词（只读）',
+  incompleteDiff: '至少一版捕获不完整，仅对比可见文本。',
+  eolOnly: '两版仅换行符不同，编辑器显示统一后的换行。',
+  sameText: '两版捕获的正文相同。',
+  attributionChanged: '两版捕获的正文相同，但记录的段落或来源不同。',
   localOnly: '如需修改首尾文字，请在宿主插件配置中编辑 prepend 和 append。',
 }
 
@@ -102,6 +129,7 @@ function InspectorForSession({ available, watchAvailability, watchCaptures, insp
   const [visible, setVisible] = useState(false)
   const [open, setOpen] = useState(false)
   const [latest, setLatest] = useState<InspectorResult>()
+  const [comparison, setComparison] = useState<{ data: PromptDocumentData; versions: NonNullable<PromptDocumentData['versions']> }>()
   const [old, setOld] = useState<InspectorResult>()
   const [choice, setChoice] = useState('latest')
   const [retry, retryRead] = useState(0)
@@ -123,6 +151,7 @@ function InspectorForSession({ available, watchAvailability, watchCaptures, insp
     setLatest(undefined)
     setOld(undefined)
     setChoice('latest')
+    setComparison(undefined)
     setNotice(undefined)
     setExporting(false)
     setReadError(false)
@@ -221,19 +250,23 @@ function InspectorForSession({ available, watchAvailability, watchCaptures, insp
       className={css.dialog ?? ""} contentClassName={css.content ?? ""}>
       <div className={css.body} aria-busy={open && (summary === undefined || exporting)}>
         {versions.length > 0 && <div className={css.versionBar}>
-          <label htmlFor={versionId}>{t('version')}</label>
-          <select id={versionId} value={choice} disabled={confirm !== undefined || exporting} onChange={event => {
+          {!comparison && <><label htmlFor={versionId}>{t('version')}</label>
+          <select id={versionId} value={choice} disabled={comparison !== undefined || confirm !== undefined || exporting} onChange={event => {
             setChoice(event.currentTarget.value); setOld(undefined); setNotice(undefined)
           }}>
             <option value="latest">{t('latest')} · #{versions[0]?.sequence}</option>
             {versions.slice(1).map(v => <option key={v.id} value={v.id}>#{v.sequence}</option>)}
             {choice !== 'latest' && !versions.slice(1).some(v => v.id === choice)
               && <option value={choice}>{old?.status === 'document' ? `#${old.data.sequence}` : t('version')}</option>}
-          </select>
+          </select></>}
+          {comparison ? <Button type="button" size="sm" onClick={() => setComparison(undefined)}>{t('single')}</Button>
+            : summary?.status === 'document' && versions.length > 1 && versions.some(v => v.id === summary.data.captureId)
+              && <Button type="button" size="sm" disabled={confirm !== undefined || exporting}
+                onClick={() => { setNotice(undefined); setComparison({ data: summary.data, versions }) }}>{t('compare')}</Button>}
           <span className={css.hint}>{t('versionNote')}</span>
         </div>}
         {open && summary === undefined && <p role="status">{t('loading')}</p>}
-        {summary && (summary.status === 'document'
+        {comparison ? <PromptComparison initial={comparison.data} versions={comparison.versions} inspect={inspect} t={t} /> : summary && (summary.status === 'document'
           ? <PromptDocument key={summary.data.captureId} data={summary.data} t={t} />
           : summary.status === 'ok' ? <pre className={css.summary}>{summary.text}</pre>
           : <p role="status">{t(summary.status)}</p>)}
@@ -243,7 +276,7 @@ function InspectorForSession({ available, watchAvailability, watchCaptures, insp
         <div className={css.actions}>
           {(readError || summary?.status === 'failure') && <Button type="button" size="sm"
             onClick={() => retryRead(value => value + 1)}>{t('retry')}</Button>}
-          {!confirm && <Button ref={exportButton} type="button" size="sm" disabled={exporting || expired || summary?.status !== 'ok' && summary?.status !== 'document'}
+          {!comparison && !confirm && <Button ref={exportButton} type="button" size="sm" disabled={exporting || expired || summary?.status !== 'ok' && summary?.status !== 'document'}
             onClick={() => { setNotice(undefined); setConfirm(summary?.status === 'document' ? { id: summary.data.captureId } : {}) }}>{t('export')}</Button>}
         </div>
         {confirm && <div className={css.confirm} role="group" aria-describedby={noticeId}>
